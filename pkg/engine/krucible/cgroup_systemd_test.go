@@ -103,6 +103,24 @@ func readInt(t *testing.T, dir, name string) int64 {
 	return v
 }
 
+// systemdVersion is the major version of the host's systemd, e.g. 257.
+func systemdVersion(t *testing.T) int {
+	t.Helper()
+	out, err := exec.Command("systemctl", "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := strings.Fields(string(out))
+	if len(f) < 2 {
+		t.Fatalf("systemctl --version: %q", out)
+	}
+	v, err := strconv.Atoi(f[1])
+	if err != nil {
+		t.Fatalf("systemctl --version: %q", out)
+	}
+	return v
+}
+
 // startStandin starts the stand-in as a daemon starts a helper, placed by m.
 func startStandin(t *testing.T, m *cgroupManager, ps placementSpec, mode string) (cmd *exec.Cmd, dir string, err error) {
 	t.Helper()
@@ -316,8 +334,12 @@ func TestSystemdAddRefKeepsTheUnitNotTheCgroup(t *testing.T) {
 		}
 		t.Logf("saved by systemd: cpu %d ms, peak memory %d MiB (live peak read %d MiB), io read %d bytes, io written %d bytes, result %s",
 			u.CPUNanos/1e6, u.MemoryPeak>>20, livePeak>>20, u.IORead, u.IOWrite, u.Result)
-		if u.CPUNanos <= 0 || u.MemoryPeak < 48<<20 || u.Result != "success" {
-			t.Errorf("figures systemd kept: %+v", u)
+		// systemd 257 keeps a stopped unit's peaks once its cgroup is gone;
+		// older releases report them unknown (-1), as the final log line then does.
+		sd := systemdVersion(t)
+		keepsPeak := sd >= 257
+		if u.CPUNanos <= 0 || u.Result != "success" || (keepsPeak && u.MemoryPeak < 48<<20) || (!keepsPeak && u.MemoryPeak != -1) {
+			t.Errorf("figures systemd %d kept: %+v", sd, u)
 		}
 		if err := m.sd.UnrefUnit(ctx, ps.unit); err != nil {
 			t.Fatal(err)

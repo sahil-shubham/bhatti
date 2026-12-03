@@ -177,9 +177,17 @@ func TestKrucibleSnapshotImportRefusesAnotherCPU(t *testing.T) {
 		// The 12-byte vendor first, then family, model, stepping, page size,
 		// TSC kHz, KVM caps, and the CPUID words (count, then
 		// leaf/subleaf/reg/bits). Leaf 1 ECX is the first word: claim every
-		// feature.
+		// feature. The vendor is swapped for whichever one the host isn't.
+		ck, err := os.ReadFile(filepath.Join(dir, checkpointFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vendor := []byte("AuthenticAMD")
+		if bytes.Equal(ck[record:record+12], vendor) {
+			vendor = []byte("GenuineIntel")
+		}
 		cases = []tamper{
-			{"vendor", "CPU vendor differs", record, []byte("AuthenticAMD")},
+			{"vendor", "CPU vendor differs", record, vendor},
 			{"feature", "lacks features the guest uses", record + 12 + 6*4 + 4 + 12, []byte{0xff, 0xff, 0xff, 0xff}},
 		}
 	}
