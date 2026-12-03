@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +43,63 @@ func TestKrucibleForward(t *testing.T) {
 	body := guestHTTPRetry(t, eng, ctx, id, guestPort, "hello-from-guest", 25*time.Second)
 	if !strings.Contains(body, "hello-from-guest") {
 		t.Fatalf("tunnel response = %q, want hello-from-guest", body)
+	}
+}
+
+// TestKrucibleForwardBurst opens many tunnels to one guest port at the same
+// instant, as a burst of public requests to an alias does. Every one must
+// connect: with a short listen backlog on the forward socket the excess
+// failed with EAGAIN, which the public proxy answered with 502.
+func TestKrucibleForwardBurst(t *testing.T) {
+	eng := newBlockRootEngine(t) // skips if libkrun/vmm/mke2fs unavailable
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	info, err := eng.Create(ctx, engine.SandboxSpec{Name: "fwd-burst", CPUs: 1, MemoryMB: 512})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	id := info.ID
+	t.Cleanup(func() { eng.Destroy(context.Background(), id) })
+
+	const guestPort = 18081
+	de := eng.(engine.DetachedExecEngine)
+	if _, _, err := de.ExecDetached(ctx, id, []string{"/bin/netcheck", "serve", fmt.Sprintf("%d", guestPort)}, "/tmp/serve.log"); err != nil {
+		t.Fatalf("ExecDetached netcheck serve: %v", err)
+	}
+	guestHTTPRetry(t, eng, ctx, id, guestPort, "hello-from-guest", 25*time.Second)
+
+	const n = 64
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		opened []io.Closer
+		failed []error
+	)
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			tun, err := eng.Tunnel(ctx, id, guestPort)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failed = append(failed, err)
+				return
+			}
+			opened = append(opened, tun)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for _, c := range opened {
+		c.Close()
+	}
+	if len(failed) > 0 {
+		t.Fatalf("%d of %d simultaneous tunnels failed to connect; first: %v", len(failed), n, failed[0])
 	}
 }
 
