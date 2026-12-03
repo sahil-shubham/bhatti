@@ -57,10 +57,12 @@ BHATTI_TOKEN=\"$(cat /var/tmp/bench-key)\" bhatti ls --json
 BHATTI_TOKEN=\"$(cat /var/tmp/bench-key)\" bhatti snapshot list --json
 ```
 
-Avoid running multiple large scenarios at once. The current server's sandbox
-quota is 120 and its guest resources are limited to 2 vCPU / 2048 MiB each;
-the examples below use 1 vCPU / 512 MiB. No run touches existing sandboxes from
-another owner; do not restart the daemon or kill the per-owner gateway.
+Avoid running multiple large scenarios at once. The account example above has
+a quota of 120 sandboxes and limits of 2 vCPU / 2048 MiB each. The examples
+below that create new VMs default to 1 vCPU / 512 MiB; for `ci`, the account's
+limits must allow the snapshot's resources instead. No run touches existing
+sandboxes from another owner; do not restart the daemon or kill the per-owner
+gateway.
 
 ## Scenarios
 
@@ -72,13 +74,14 @@ For short acceptance runs use `-n`/`-levels 1`/`-aliases 1`/`-fan-in 2`,
 | --- | --- | --- |
 | `baseline` | `$B baseline $COMMON -cli /usr/local/bin/bhatti` | 30 sequential exec and file 1 KiB/100 KiB/1 MiB write+read samples; 15 sequential create/destroy, stop/start/first exec, fork and memory checkpoint/resume samples; one browser-tier create; CLI exec/create separately when `-cli` set. Warm first exec is measured **only after** `GET /sandboxes` reports `thermal=warm` (up to 2 min wait each); explicit stop is a v2 power-off, not a warm pause. |
 | `ramp` | `for op in create fork resume wake; do $B ramp $COMMON -op "$op" -levels 1,5,10,25,50; done` | A barrier starts all L calls together. Each level has individual call samples and batch-wall elapsed + successes and ops/s. Forks share one source; restores share one checkpoint; wake uses L stopped sandboxes and executes `/bin/true`. Wake **setup** creates are paced to stay below the owner's create limit; timed wake calls are not paced. Clean up between levels. Each `-op` is a separate run. |
+| `ci` | `$B ci $COMMON -snapshot <name> -cmd '<...>' -levels 1,2,3,4,6 -cmd-timeout 30m` | A barrier starts L workers; each resumes the caller's existing memory snapshot, runs `/bin/sh -c <cmd>`, and destroys its sandbox. Reports resume, command and end-to-end latency, batch wall and host CPU/memory per level-round. The source snapshot is never modified or deleted. |
 | `exec` | `$B exec $COMMON -n 10 -c 4 -duration 60s` | N hot sandboxes × C independent persistent-client exec loops; successful and attempted ops/s plus latency/error distribution during the active window. |
 | `swarm` | `$B swarm $COMMON -n 10 -duration 600s -k 5 -think 200ms` | Each agent repeats create, k execs, 100 KiB file write and verified read, every third **successful create** loop fork+exec, then destroys the fork and parent. Attempted vs successful loop throughput, failures, randomized think delay up to `-think`. |
 | `proxy` | `$B proxy $COMMON -domain agni-02.karkhana.dev -levels 1,10,50 -duration 15s -fan-in 100 -aliases 10` | Browser-tier Node HTTP server published on port 3000: sustained public TLS keep-alive load with C clients **for each level**, then 100 simultaneous requests to one stopped alias, then one simultaneous request to each of 10 stopped aliases. Record HTTP errors/429s as failures, not completed requests. |
 | `net` | `$B net $COMMON -levels 1,5,10 -connect-samples 30 -net-timeout 30s` | 100 MiB public download from each guest at each N, guest-measured `curl` bytes/s and aggregate MB/s; guest-side TCP connect latency samples to `1.1.1.1:443`; one sibling-only browser pair streams data over their guest IPs. Guest **setup** creates are paced to stay below the owner's create limit; one bounded download per guest/level, **not** a `-duration` steady loop. |
 | `density` | `$B density $COMMON -n 30 -step 10` | Creates minimal VMs with quota-paced setup and refreshes them with `/bin/true` before each all-hot capture at 10/20/30 (earlier VMs would otherwise warm while the later ones are created). Then leaves **all** idle until they report thermal warm (max 2 min), and captures warm PSS, available RAM, per-VM distribution and per-step creation latency. |
 
-Only `net`'s guests use public network egress; the sibling pair explicitly opts
+Of the built-in workloads, only `net`'s guests use public network egress; its sibling pair explicitly opts
 into same-owner sibling access. The proxy's Node server is a **guest init
 session**, relaunched on cold boot rather than lost with a one-shot exec;
 the sibling server uses detached exec to outlive its initial piped request.
@@ -90,6 +93,23 @@ suggested speed-test URLs returned TLS EOF from that host when checked; use
 guest download and the curl result records failures as failures, not zero MB/s.
 Public paths also depend on DNS/TLS and the guest proxy; document any external
 CDN/throttling when comparing net runs.
+
+`ci` defaults to `-levels 1,2,3,4`, `-rounds 1` per level, and `-settle 30s`
+between cleaned-up batches. `-cmd-timeout` (default `30m`, max `24h`) replaces
+the common `-timeout` only for the command call. It bounds both the HTTP call
+and daemon exec; use the control socket or a direct API endpoint without a
+short proxy timeout. The command is included in `meta.json`; don't put
+credentials in it.
+
+Before each `ci` batch and every 5 seconds while it runs, the bench checks
+local `/proc/meminfo` against `-min-mem-available` (default 4096 MiB) and checks
+for `-abort-file PATH`, if set. An external watcher can create that file when
+real CI starts. Either trigger cancels the batch, cleans up its sandboxes, and
+stops the run with a reason in `summary.json`. The memory check is independent
+of `-sample`; if the local host has no `/proc/meminfo`, the run notes that the
+memory check was skipped, but still checks the abort file.
+Per-batch host metrics are `null` if no usable sample was taken in that
+window (for example, with `-sample=false`).
 
 ## Flags and measurement semantics
 

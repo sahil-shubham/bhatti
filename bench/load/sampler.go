@@ -70,6 +70,9 @@ type HostSampler struct {
 	prevTotal uint64
 	prevIdle  uint64
 	processes map[int]processTicks
+
+	captureWindow bool
+	window        []hostWindowSample
 }
 
 func newHostSampler(w io.Writer, dataDir, benchOwner string) *HostSampler {
@@ -91,6 +94,20 @@ func (s *HostSampler) SetBenchOwner(owner string) {
 	s.mu.Lock()
 	s.benchOwner = owner
 	s.mu.Unlock()
+}
+
+func (s *HostSampler) startWindow() {
+	s.mu.Lock()
+	s.captureWindow = true
+	s.window = s.window[:0]
+	s.mu.Unlock()
+}
+
+func (s *HostSampler) endWindow(start, end time.Time) hostWindowSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.captureWindow = false
+	return summarizeHostWindow(s.window, start, end)
 }
 
 func (s *HostSampler) Sample(now time.Time) HostSample {
@@ -140,6 +157,9 @@ func (s *HostSampler) Sample(now time.Time) HostSample {
 	result.CPUDeltaAvailable = s.prevTotal != 0 && total > s.prevTotal && idle >= s.prevIdle && idle-s.prevIdle <= total-s.prevTotal
 	if result.CPUDeltaAvailable {
 		result.CPUPercent = 100 * float64(total-s.prevTotal-(idle-s.prevIdle)) / float64(total-s.prevTotal)
+	}
+	if s.captureWindow {
+		s.window = append(s.window, hostWindowSample{now, result.MemAvailableMB, result.CPUPercent, result.CPUDeltaAvailable})
 	}
 	result.ProcessCPUDeltaComplete = result.CPUDeltaAvailable && cores > 0
 	var totalDelta uint64

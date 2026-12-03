@@ -477,7 +477,7 @@ func (r *run) ramp() error {
 		batches = append(batches, map[string]any{"op": r.cfg.op, "level": level, "wall_ms": float64(wall) / float64(time.Millisecond), "ok": success, "errors": level - success, "ops_per_s": float64(success) / wall.Seconds()})
 		for _, id := range ids {
 			if id != "" {
-				if e := r.destroyMeasured(ctx, "level_cleanup_destroy", id); e != nil {
+				if e := rateLimitRetry(ctx, func() error { return r.destroyMeasured(ctx, "level_cleanup_destroy", id) }); e != nil {
 					allErrs = append(allErrs, e)
 				}
 			}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -29,6 +30,7 @@ type options struct {
 	iterations, lifecycle, n, c, k, fanIn, aliases, step, connectSamples, cpus, memory               int
 	duration, think, timeout, netTimeout                                                             time.Duration
 	sample                                                                                           bool
+	ci                                                                                               *ciOptions
 }
 
 type run struct {
@@ -47,6 +49,8 @@ type run struct {
 	sampler       *HostSampler
 }
 
+const cleanupTimeout = 4 * time.Minute
+
 func main() {
 	if err := execute(os.Args[1:]); err != nil {
 		log.Print(err)
@@ -56,7 +60,7 @@ func main() {
 
 func execute(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stderr, "usage: bench-load <baseline|ramp|exec|swarm|proxy|net|density> [flags]\nflags follow the scenario name; see bench/load/README.md")
+		fmt.Fprintln(os.Stderr, "usage: bench-load <baseline|ramp|ci|exec|swarm|proxy|net|density> [flags]\nflags follow the scenario name; see bench/load/README.md")
 		return nil
 	}
 	scenario := args[0]
@@ -103,7 +107,7 @@ func execute(args []string) error {
 	r := &run{cfg: cfg, api: api, prefix: prefix, ctx: ctx, owned: make(map[string]struct{}), snapshots: make(map[string]struct{}), sampleEncoder: json.NewEncoder(f), extra: make(map[string]any), windows: make(map[string]time.Duration)}
 	defer func() {
 		// Cleanup uses an independent context even when SIGINT cancelled the load.
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cleanCancel()
 		if err := r.cleanup(cleanCtx); err != nil {
 			log.Printf("CLEANUP FAILED (prefix %s): %v", r.prefix, err)
@@ -111,6 +115,14 @@ func execute(args []string) error {
 	}()
 	host := hostInfo(cfg.dataDir)
 	meta := map[string]any{"started_at": started, "scenario": scenario, "parameters": cfg.meta(), "host": host, "api_mode": api.mode, "git_sha": gitSHA(), "server_version": api.version(ctx), "run_prefix": prefix, "go_version": runtime.Version()}
+	if cfg.ci != nil {
+		if _, err := os.Stat(ciMeminfoPath); errors.Is(err, os.ErrNotExist) {
+			const note = "memory guard skipped: /proc/meminfo unavailable"
+			cfg.ci.skipMemoryGuard = true
+			meta["memory_guard_note"] = note
+			r.extra["memory_guard_note"] = note
+		}
+	}
 	if err := writeJSON(filepath.Join(outDir, "meta.json"), meta); err != nil {
 		return err
 	}
@@ -131,6 +143,8 @@ func execute(args []string) error {
 		runErr = r.baseline()
 	case "ramp":
 		runErr = r.ramp()
+	case "ci":
+		runErr = r.ci()
 	case "exec":
 		runErr = r.execLoad()
 	case "swarm":
@@ -146,7 +160,7 @@ func execute(args []string) error {
 		r.extra["host_end_of_workload"] = r.sampler.Sample(time.Now())
 	}
 	// Include cleanup failures in a completed run rather than silently leaving VMs.
-	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	cleanupErr := r.cleanup(cleanCtx)
 	cleanCancel()
 	if cleanupErr != nil {
@@ -180,12 +194,15 @@ func execute(args []string) error {
 
 func parseFlags(scenario string, args []string) (options, error) {
 	switch scenario {
-	case "baseline", "ramp", "exec", "swarm", "proxy", "net", "density":
+	case "baseline", "ramp", "ci", "exec", "swarm", "proxy", "net", "density":
 	default:
 		return options{}, fmt.Errorf("unknown scenario %q", scenario)
 	}
 	cfg := options{api: "unix:///var/lib/bhatti/api.sock", token: os.Getenv("BHATTI_TOKEN"), out: "results", tier: "minimal", network: "default", levels: "1,5,10,25,50", op: "create", iterations: 30, lifecycle: 15, n: 10, c: 4, k: 5, fanIn: 100, aliases: 10, step: 10, connectSamples: 30, duration: 60 * time.Second, timeout: 2 * time.Minute, netTimeout: 30 * time.Second, dataDir: "/var/lib/bhatti", url: "https://download.thinkbroadband.com/100MB.zip"}
 	switch scenario {
+	case "ci":
+		cfg.levels = "1,2,3,4"
+		cfg.ci = &ciOptions{}
 	case "swarm":
 		cfg.duration = 600 * time.Second
 	case "proxy":
@@ -212,7 +229,7 @@ func parseFlags(scenario string, args []string) (options, error) {
 	fs.StringVar(&cfg.network, "network", cfg.network, "network policy (net sibling test uses allow-siblings)")
 	fs.StringVar(&cfg.domain, "domain", "", "public proxy zone (e.g. agni-02.karkhana.dev)")
 	fs.StringVar(&cfg.url, "url", cfg.url, "public download URL for net scenario")
-	fs.StringVar(&cfg.levels, "levels", cfg.levels, "comma-separated concurrency levels (ramp; proxy hot counts; net guest counts)")
+	fs.StringVar(&cfg.levels, "levels", cfg.levels, "comma-separated concurrency levels (ramp/ci; proxy hot counts; net guest counts)")
 	fs.StringVar(&cfg.op, "op", cfg.op, "ramp operation: create|fork|resume|wake")
 	fs.StringVar(&cfg.cli, "cli", "", "baseline only: local bhatti CLI executable for separately measured CLI overhead")
 	fs.StringVar(&cfg.dataDir, "data-dir", cfg.dataDir, "daemon data dir, used for filesystem metadata")
@@ -233,6 +250,9 @@ func parseFlags(scenario string, args []string) (options, error) {
 	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "per API operation timeout")
 	fs.DurationVar(&cfg.netTimeout, "net-timeout", cfg.netTimeout, "per guest download duration cap")
 	fs.BoolVar(&cfg.sample, "sample", cfg.sample, "sample Linux host /proc every second")
+	if cfg.ci != nil {
+		cfg.ci.bindFlags(fs)
+	}
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -242,12 +262,27 @@ func parseFlags(scenario string, args []string) (options, error) {
 	if cfg.n < 1 || cfg.c < 1 || cfg.k < 1 || cfg.step < 1 || cfg.iterations < 1 || cfg.lifecycle < 1 || cfg.fanIn < 1 || cfg.aliases < 1 || cfg.connectSamples < 1 || cfg.cpus < 1 || cfg.memory < 128 || cfg.duration <= 0 || cfg.timeout <= 0 || cfg.netTimeout <= 0 || cfg.think < 0 {
 		return cfg, errors.New("counts and durations must be positive (think time may be zero; memory >=128)")
 	}
+	if cfg.ci != nil {
+		if err := cfg.ci.validate(cfg.levels); err != nil {
+			return cfg, err
+		}
+	}
 	return cfg, nil
 }
 
 func (o options) meta() map[string]any {
 	// Explicit whitelist: never persist the token, token file path or CLI environment.
-	return map[string]any{"api": o.api, "out": o.out, "tier": o.tier, "image": o.image, "network": o.network, "domain": o.domain, "url": o.url, "levels": o.levels, "op": o.op, "owner_id": o.ownerID, "iterations": o.iterations, "lifecycle": o.lifecycle, "n": o.n, "c": o.c, "k": o.k, "fan_in": o.fanIn, "aliases": o.aliases, "step": o.step, "connect_samples": o.connectSamples, "cpus": o.cpus, "memory_mb": o.memory, "duration": o.duration.String(), "think": o.think.String(), "timeout": o.timeout.String(), "net_timeout": o.netTimeout.String(), "sample": o.sample, "cli": o.cli != ""}
+	parameters := map[string]any{"api": o.api, "out": o.out, "tier": o.tier, "image": o.image, "network": o.network, "domain": o.domain, "url": o.url, "levels": o.levels, "op": o.op, "owner_id": o.ownerID, "iterations": o.iterations, "lifecycle": o.lifecycle, "n": o.n, "c": o.c, "k": o.k, "fan_in": o.fanIn, "aliases": o.aliases, "step": o.step, "connect_samples": o.connectSamples, "cpus": o.cpus, "memory_mb": o.memory, "duration": o.duration.String(), "think": o.think.String(), "timeout": o.timeout.String(), "net_timeout": o.netTimeout.String(), "sample": o.sample, "cli": o.cli != ""}
+	if o.ci != nil {
+		parameters["snapshot"] = o.ci.snapshot
+		parameters["cmd"] = o.ci.command
+		parameters["rounds"] = o.ci.rounds
+		parameters["cmd_timeout"] = o.ci.cmdTimeout.String()
+		parameters["settle"] = o.ci.settle.String()
+		parameters["min_mem_available_mib"] = o.ci.minMemAvailable
+		parameters["abort_file"] = o.ci.abortFile
+	}
+	return parameters
 }
 
 func (r *run) nextName() string {
@@ -306,21 +341,42 @@ func (r *run) track(id string)         { r.mu.Lock(); r.owned[id] = struct{}{}; 
 func (r *run) untrack(id string)       { r.mu.Lock(); delete(r.owned, id); r.mu.Unlock() }
 func (r *run) trackSnapshot(id string) { r.mu.Lock(); r.snapshots[id] = struct{}{}; r.mu.Unlock() }
 
+// rateLimitRetry runs fn until it succeeds, fails with something other than a
+// 429, or ctx ends. Cleanup must finish under the per-user rate limits that a
+// fast scenario has just drained; only measured operations report 429s as
+// results.
+func rateLimitRetry(ctx context.Context, fn func() error) error {
+	for {
+		err := fn()
+		var apiErr *apiError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTooManyRequests {
+			return err
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+}
+
 func (r *run) cleanup(ctx context.Context) error {
+	sandboxErr := r.cleanupSandboxes(ctx)
+	if r.cfg.ci != nil {
+		// CI borrows its source snapshot and never owns a snapshot.
+		return sandboxErr
+	}
+	return errors.Join(sandboxErr, r.cleanupSnapshots(ctx))
+}
+
+func (r *run) cleanupSandboxes(ctx context.Context) error {
 	// List by user and exact unique prefix to recover even creates whose response timed out.
-	list, listErr := r.api.list(ctx)
+	var list []sandbox
+	listErr := rateLimitRetry(ctx, func() (e error) { list, e = r.api.list(ctx); return e })
 	if listErr == nil {
 		for _, sb := range list {
 			if strings.HasPrefix(sb.Name, r.prefix+"-") {
 				r.track(sb.ID)
-			}
-		}
-	}
-	snapList, snapListErr := r.api.listSnapshots(ctx)
-	if snapListErr == nil {
-		for _, snap := range snapList {
-			if strings.HasPrefix(snap.Name, r.prefix+"-") {
-				r.trackSnapshot(snap.Name)
 			}
 		}
 	}
@@ -329,30 +385,46 @@ func (r *run) cleanup(ctx context.Context) error {
 	for id := range r.owned {
 		ids = append(ids, id)
 	}
+	r.mu.Unlock()
+	var errs []error
+	for _, id := range ids {
+		if err := rateLimitRetry(ctx, func() error { return r.api.destroy(ctx, id) }); err != nil {
+			errs = append(errs, fmt.Errorf("destroy %s: %w", id, err))
+		} else {
+			r.untrack(id)
+		}
+	}
+	if listErr != nil {
+		errs = append(errs, fmt.Errorf("list owned sandboxes for cleanup: %w", listErr))
+	}
+	return errors.Join(errs...)
+}
+
+func (r *run) cleanupSnapshots(ctx context.Context) error {
+	var snapList []snapshot
+	snapListErr := rateLimitRetry(ctx, func() (e error) { snapList, e = r.api.listSnapshots(ctx); return e })
+	if snapListErr == nil {
+		for _, snap := range snapList {
+			if strings.HasPrefix(snap.Name, r.prefix+"-") {
+				r.trackSnapshot(snap.Name)
+			}
+		}
+	}
+	r.mu.Lock()
 	snaps := make([]string, 0, len(r.snapshots))
 	for id := range r.snapshots {
 		snaps = append(snaps, id)
 	}
 	r.mu.Unlock()
 	var errs []error
-	for _, id := range ids {
-		if err := r.api.destroy(ctx, id); err != nil {
-			errs = append(errs, fmt.Errorf("destroy %s: %w", id, err))
-		} else {
-			r.untrack(id)
-		}
-	}
 	for _, id := range snaps {
-		if err := r.api.deleteSnapshot(ctx, id); err != nil {
+		if err := rateLimitRetry(ctx, func() error { return r.api.deleteSnapshot(ctx, id) }); err != nil {
 			errs = append(errs, fmt.Errorf("delete snapshot %s: %w", id, err))
 		} else {
 			r.mu.Lock()
 			delete(r.snapshots, id)
 			r.mu.Unlock()
 		}
-	}
-	if listErr != nil {
-		errs = append(errs, fmt.Errorf("list owned sandboxes for cleanup: %w", listErr))
 	}
 	if snapListErr != nil {
 		errs = append(errs, fmt.Errorf("list owned snapshots for cleanup: %w", snapListErr))

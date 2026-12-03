@@ -85,6 +85,14 @@ func newAPI(addr, token string, timeout time.Duration) (*apiClient, error) {
 	return &apiClient{client: &http.Client{Transport: tr, Timeout: timeout}, base: base, mode: mode, token: token}, nil
 }
 
+// Use a different deadline without opening a second connection pool.
+func (a apiClient) withTimeout(timeout time.Duration) *apiClient {
+	client := *a.client
+	client.Timeout = timeout
+	a.client = &client
+	return &a
+}
+
 func (a *apiClient) request(ctx context.Context, method, path string, body io.Reader, contentType string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, a.base+path, body)
 	if err != nil {
@@ -208,8 +216,16 @@ func (a *apiClient) destroy(ctx context.Context, id string) error {
 	return a.json(ctx, http.MethodDelete, "/sandboxes/"+url.PathEscape(id), nil, nil)
 }
 func (a *apiClient) exec(ctx context.Context, id string, argv ...string) (execResult, error) {
+	return a.execWithTimeout(ctx, id, 0, argv...)
+}
+
+func (a *apiClient) execWithTimeout(ctx context.Context, id string, timeoutSec int, argv ...string) (execResult, error) {
+	body := struct {
+		Cmd        []string `json:"cmd"`
+		TimeoutSec int      `json:"timeout_sec,omitempty"`
+	}{argv, timeoutSec}
 	var result execResult
-	err := a.json(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/exec", map[string]any{"cmd": argv}, &result)
+	err := a.json(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(id)+"/exec", body, &result)
 	if err == nil && result.ExitCode != 0 {
 		err = fmt.Errorf("guest exit %d: %s", result.ExitCode, strings.TrimSpace(result.Stderr))
 	}

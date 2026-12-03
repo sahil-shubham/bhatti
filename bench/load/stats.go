@@ -33,6 +33,11 @@ type OpSummary struct {
 	ThroughputOpsPerS float64 `json:"throughput_ops_per_s"`
 }
 
+// nearestRankIndex returns the zero-based rank for a nonempty sorted sample.
+func nearestRankIndex(n int, p float64) int {
+	return int(math.Ceil(p*float64(n))) - 1
+}
+
 func summarize(samples []Sample, duration time.Duration) map[string]OpSummary {
 	type accumulator struct {
 		summary    OpSummary
@@ -72,8 +77,7 @@ func summarize(samples []Sample, duration time.Duration) map[string]OpSummary {
 		if len(group.latencies) > 0 {
 			sort.Float64s(group.latencies)
 			percentile := func(p float64) float64 {
-				rank := int(math.Ceil(p * float64(len(group.latencies))))
-				return group.latencies[rank-1]
+				return group.latencies[nearestRankIndex(len(group.latencies), p)]
 			}
 			summary.P50MS = percentile(0.50)
 			summary.P90MS = percentile(0.90)

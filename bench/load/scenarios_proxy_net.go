@@ -21,6 +21,10 @@ const (
 	// The peer serves 32 MiB; the curl limit also bounds user-supplied download URLs.
 	peerBytes    = 32 << 20
 	maxCurlBytes = 120_000_000
+	// The public proxy gives one client IP a burst of 500 requests refilled at
+	// 25/s, and the hot phase from this one host drains it. A full refill plus
+	// margin before the cold requests makes them measure the wake, not the limiter.
+	proxyLimiterRefill = 25 * time.Second
 )
 
 const benchServerJS = `const http = require('node:http');
@@ -360,6 +364,11 @@ func (r *run) proxySingle(client *http.Client, domain string, levels []int) (err
 	}
 	if stopErr := r.measure(r.ctx, "proxy.stop", func(ctx context.Context) error { return r.api.stop(ctx, sb.ID) }); stopErr != nil {
 		return errors.Join(err, stopErr)
+	}
+	select {
+	case <-time.After(proxyLimiterRefill):
+	case <-r.ctx.Done():
+		return errors.Join(err, r.ctx.Err())
 	}
 	return errors.Join(err, r.proxyBurst(client, []string{publicURL}, r.cfg.fanIn, "proxy.cold.request", "proxy_cold"))
 }
