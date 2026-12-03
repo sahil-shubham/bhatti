@@ -123,8 +123,9 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 	// Published URLs (single query for all user's rules)
 	rules, _ := s.store.ListUserPublishRules(r.Context(), user.ID)
 	urlsByID := make(map[string][]string)
+	zone := s.domainFor(r).ProxyZone
 	for _, r := range rules {
-		url := publishedURL(r.Alias, s.proxyZone, s.publicProxyAddr)
+		url := publishedURL(r.Alias, zone, s.publicProxyAddr)
 		urlsByID[r.SandboxID] = append(urlsByID[r.SandboxID], url)
 	}
 

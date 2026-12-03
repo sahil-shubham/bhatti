@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,8 +197,11 @@ func TestPublishNonexistentSandbox(t *testing.T) {
 // Phase 2: Domain Mode — Host-Based Routing
 // ==========================================================================
 
-func setupDomainMode(t *testing.T) (*Server, *httptest.Server) {
+func setupDomainMode(t *testing.T, domains ...Domain) (*Server, *httptest.Server) {
 	t.Helper()
+	if len(domains) == 0 {
+		domains = []Domain{{APIHost: "api.test.sh", ProxyZone: "test.sh"}}
+	}
 	dir := t.TempDir()
 	st, err := store.New(t.Context(), filepath.Join(dir, "test.db"))
 	if err != nil {
@@ -211,10 +215,7 @@ func setupDomainMode(t *testing.T) (*Server, *httptest.Server) {
 	})
 
 	eng := newMockEngine()
-	srv := New(eng, st, dir,
-		WithProxyZone("test.sh"),
-		WithAPIHost("api.test.sh"),
-	)
+	srv := New(eng, st, dir, WithDomains(domains...))
 	pub := NewPublicProxyHandler(eng, st, srv.ResumeSem(),
 		func(engineID string) { srv.TouchActivity(engineID) },
 		func(ctx context.Context, engineID string) error { return srv.EnsureHot(ctx, engineID) },
@@ -298,6 +299,66 @@ func TestAPIHostRouting(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("sandboxes on api host: expected 200, got %d", resp.StatusCode)
+	}
+}
+
+// Two names on one daemon: each API host is the API, aliases resolve under
+// every zone (the longest one when zones nest), and URLs in API answers use
+// the name the request came in on.
+func TestDomainsRouteEachNameAndAnswerWithItsOwn(t *testing.T) {
+	srv, ts := setupDomainMode(t,
+		Domain{APIHost: "api.test.sh", ProxyZone: "test.sh"},
+		Domain{APIHost: "api.other.dev", ProxyZone: "other.dev"},
+		Domain{APIHost: "api.edge.test.sh", ProxyZone: "edge.test.sh"},
+	)
+	for host, want := range map[string]int{"api.other.dev": 401, "api.test.sh": 401, "nope.example.com": 404} {
+		resp := doReqWithHost(t, ts, "GET", host, "/sandboxes", false)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET /sandboxes on %s without a key: %d, want %d", host, resp.StatusCode, want)
+		}
+	}
+	for host, want := range map[string]string{"app.other.dev": "app", "app.test.sh": "app", "app.edge.test.sh": "app", "a.b.test.sh": "a.b"} {
+		if got, ok := srv.aliasFor(host); !ok || got != want {
+			t.Errorf("aliasFor(%s) = %q, %v; want %q", host, got, ok, want)
+		}
+	}
+	if _, ok := srv.aliasFor("other.dev"); ok {
+		t.Error("a zone's own name is not an alias")
+	}
+
+	sb := createSandbox(t, ts, uniqueName(t, "domains"))
+	req, _ := http.NewRequest("POST", ts.URL+"/sandboxes/"+sb.ID+"/publish", strings.NewReader(`{"port":8080,"alias":"two-names"}`))
+	req.Host = "api.other.dev"
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var published struct{ URL string }
+	decodeJSON(t, resp, &published)
+	if published.URL != "https://two-names.other.dev" {
+		t.Errorf("publish via api.other.dev answered %q", published.URL)
+	}
+	resp = doReqWithHost(t, ts, "GET", "api.test.sh", "/sandboxes", true)
+	var list []struct {
+		ID   string
+		URLs []string
+	}
+	decodeJSON(t, resp, &list)
+	found := false
+	for _, s := range list {
+		if s.ID != sb.ID {
+			continue
+		}
+		found = true
+		if len(s.URLs) != 1 || s.URLs[0] != "https://two-names.test.sh" {
+			t.Errorf("list via api.test.sh answered %v", s.URLs)
+		}
+	}
+	if !found {
+		t.Errorf("list via api.test.sh lacks %s", sb.ID)
 	}
 }
 

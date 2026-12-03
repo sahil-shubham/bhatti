@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/sahil-shubham/bhatti/pkg"
 	"github.com/sahil-shubham/bhatti/pkg/backup"
@@ -73,6 +72,10 @@ func runDaemon() {
 	}
 	if err := cfg.Cgroups.Validate(); err != nil {
 		slog.Error("invalid cgroups", "error", err)
+		os.Exit(1)
+	}
+	if err := cfg.NormalizeDomains(); err != nil {
+		slog.Error("invalid domain config", "error", err)
 		os.Exit(1)
 	}
 	if cfg.ConfigPath != "" {
@@ -213,11 +216,12 @@ func runDaemon() {
 	}
 	srvOpts = append(srvOpts, server.WithRateLimits(cfg.RateLimits))
 	srvOpts = append(srvOpts, server.WithMountRoots(cfg.MountRoots, cfg.ConfigPaths))
-	if cfg.Domain != nil {
-		srvOpts = append(srvOpts,
-			server.WithProxyZone(cfg.Domain.ProxyZone),
-			server.WithAPIHost(cfg.Domain.APIHost),
-		)
+	if len(cfg.Domains) > 0 {
+		domains := make([]server.Domain, len(cfg.Domains))
+		for i, d := range cfg.Domains {
+			domains[i] = server.Domain{APIHost: d.APIHost, ProxyZone: d.ProxyZone}
+		}
+		srvOpts = append(srvOpts, server.WithDomains(domains...))
 	}
 	srv := server.New(eng, st, cfg.DataDir, srvOpts...)
 
@@ -250,7 +254,7 @@ func runDaemon() {
 	}
 
 	var servers []*http.Server
-	if cfg.Domain != nil {
+	if len(cfg.Domains) > 0 {
 		servers = startDomainMode(cfg, eng, st, srv)
 	} else {
 		servers = startPlainMode(cfg, eng, st, srv)
@@ -423,7 +427,6 @@ func redirectHTTPS(w http.ResponseWriter, r *http.Request) {
 
 // startDomainMode starts :443 + :80 (redirect) + the local control socket.
 func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *server.Server) []*http.Server {
-	dom := cfg.Domain
 	var servers []*http.Server
 
 	// Create public proxy handler and attach to server for host-based routing
@@ -435,49 +438,14 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 	pubHandler.SetRecordEvent(func(e store.Event) { srv.RecordEvent(e) })
 	srv.SetPublicProxy(pubHandler)
 
-	// TLS config
-	var tlsConfig *tls.Config
-	var httpHandler http.Handler // :80 handler
-
-	if dom.TLSCert != "" && dom.TLSKey != "" {
-		// Option A: Bring your own (wildcard) cert
-		cert, err := tls.LoadX509KeyPair(dom.TLSCert, dom.TLSKey)
-		if err != nil {
-			slog.Error("load TLS cert", "error", err)
-			os.Exit(1)
-		}
-		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
-		httpHandler = http.HandlerFunc(redirectHTTPS)
-	} else if dom.ACMEEmail != "" {
-		// Option B: Per-alias autocert
-		slog.Warn("per-alias TLS is rate-limited to 50 new aliases/week — for preview environments, use a wildcard cert (tls_cert/tls_key)")
-		certDir := filepath.Join(cfg.DataDir, "certs")
-		os.MkdirAll(certDir, 0700)
-		cm := &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			HostPolicy: srv.HostPolicy,
-			Cache:      autocert.DirCache(certDir),
-			Email:      dom.ACMEEmail,
-		}
-		tlsConfig = cm.TLSConfig()
-		// Strip "h2" from autocert's NextProtos — we disable HTTP/2 via
-		// TLSNextProto (below), but if the TLS layer still advertises h2
-		// in ALPN, Cloudflare will negotiate it and then send h2 frames
-		// that Go's HTTP/1.1 parser cannot read → broken connections.
-		filtered := tlsConfig.NextProtos[:0]
-		for _, p := range tlsConfig.NextProtos {
-			if p != "h2" {
-				filtered = append(filtered, p)
-			}
-		}
-		tlsConfig.NextProtos = filtered
-		httpHandler = cm.HTTPHandler(http.HandlerFunc(redirectHTTPS))
-	} else {
-		slog.Error("domain mode requires tls_cert+tls_key or acme_email")
+	// Certificates by server name, re-read when renewed.
+	tlsDomains, err := newDomainTLS(cfg.Domains, cfg.DataDir, srv.HostPolicy)
+	if err != nil {
+		slog.Error("domain mode TLS", "error", err)
 		os.Exit(1)
 	}
 
-	// :443 — serves both API (api.bhatti.sh) and proxy (*.bhatti.sh)
+	// :443 — serves the API hosts (api.bhatti.sh) and their proxy zones (*.bhatti.sh)
 	//
 	// Disable HTTP/2 on the origin. Cloudflare's "HTTP/2 to Origin" (enabled
 	// by default) negotiates h2 via ALPN when the origin advertises it.
@@ -494,17 +462,16 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 	httpsServer := &http.Server{
 		Addr:              ":443",
 		Handler:           srv,
-		TLSConfig:         tlsConfig,
+		TLSConfig:         tlsDomains.config(),
 		TLSNextProto:      make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 	servers = append(servers, httpsServer)
 	go func() {
-		slog.Info("bhatti listening (domain mode)",
-			"api", "https://"+dom.APIHost,
-			"proxy", "https://*."+dom.ProxyZone,
-		)
+		for _, d := range cfg.Domains {
+			slog.Info("bhatti listening (domain mode)", "api", "https://"+d.APIHost, "proxy", "https://*."+d.ProxyZone)
+		}
 		if err := httpsServer.ListenAndServeTLS("", ""); err != http.ErrServerClosed {
 			slog.Error("HTTPS server failed", "error", err)
 			os.Exit(1)
@@ -514,7 +481,7 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 	// :80 — ACME challenges + HTTPS redirect
 	httpServer := &http.Server{
 		Addr:    ":80",
-		Handler: httpHandler,
+		Handler: tlsDomains.httpHandler(),
 	}
 	servers = append(servers, httpServer)
 	go func() {

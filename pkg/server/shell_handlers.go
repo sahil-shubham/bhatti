@@ -175,7 +175,7 @@ func (s *Server) handleShellTokenCreate(w http.ResponseWriter, r *http.Request) 
 		errResp(w, 500, "failed to set shell token")
 		return
 	}
-	url := fmt.Sprintf("https://%s/_shell/%s#token=%s", s.apiHost, sb.ID, token)
+	url := fmt.Sprintf("https://%s/_shell/%s#token=%s", s.domainFor(r).APIHost, sb.ID, token)
 	writeJSON(w, 200, map[string]string{
 		"token": token,
 		"url":   url,

@@ -39,8 +39,11 @@ type Config struct {
 	// Public proxy (Phase 1: path-based, for dev/testing)
 	PublicProxyListen string `yaml:"public_proxy_listen,omitempty"` // e.g. ":8443"
 
-	// Domain mode (Phase 2: host-based routing + TLS)
-	Domain *DomainConfig `yaml:"domain,omitempty"`
+	// Domain mode: host-based routing and TLS on :443. Domains lists every
+	// public name the daemon answers to; Domain is the single-name form, still
+	// accepted on its own. NormalizeDomains folds it into Domains.
+	Domain  *DomainConfig  `yaml:"domain,omitempty"`
+	Domains []DomainConfig `yaml:"domains,omitempty"`
 
 	// DefaultEgress is the network posture for sandboxes created without one:
 	// "none" (no network device; the default), "deny" (allow-lists only) or "public".
@@ -141,13 +144,46 @@ type BackupSchedule struct {
 	Retention int    `yaml:"retention"` // keep last N backups
 }
 
-// DomainConfig configures domain mode with host-based routing and TLS.
+// DomainConfig is one public name in domain mode: the API host, the zone its
+// published aliases live under, and the certificate for both.
 type DomainConfig struct {
 	APIHost   string `yaml:"api_host"`   // e.g. "api.bhatti.sh"
 	ProxyZone string `yaml:"proxy_zone"` // e.g. "bhatti.sh" — published apps get <alias>.bhatti.sh
 	ACMEEmail string `yaml:"acme_email"` // for per-alias autocert (fallback)
-	TLSCert   string `yaml:"tls_cert"`   // wildcard cert path (recommended)
+	TLSCert   string `yaml:"tls_cert"`   // wildcard cert path (recommended); re-read when it changes
 	TLSKey    string `yaml:"tls_key"`    // wildcard key path
+}
+
+// NormalizeDomains folds the single-name Domain form into Domains and checks
+// the list: each entry needs api_host, proxy_zone and either tls_cert with
+// tls_key or acme_email, and no API host or zone may appear twice.
+func (c *Config) NormalizeDomains() error {
+	if c.Domain != nil {
+		if len(c.Domains) > 0 {
+			return fmt.Errorf("set domain or domains, not both")
+		}
+		c.Domains = []DomainConfig{*c.Domain}
+		c.Domain = nil
+	}
+	hosts := make(map[string]bool, len(c.Domains))
+	zones := make(map[string]bool, len(c.Domains))
+	for i, d := range c.Domains {
+		switch {
+		case d.APIHost == "" || d.ProxyZone == "":
+			return fmt.Errorf("domains[%d]: api_host and proxy_zone are both required", i)
+		case (d.TLSCert == "") != (d.TLSKey == ""):
+			return fmt.Errorf("domains[%d] (%s): tls_cert and tls_key go together", i, d.APIHost)
+		case d.TLSCert == "" && d.ACMEEmail == "":
+			return fmt.Errorf("domains[%d] (%s): needs tls_cert and tls_key, or acme_email", i, d.APIHost)
+		case hosts[d.APIHost]:
+			return fmt.Errorf("domains[%d]: api_host %s is listed twice", i, d.APIHost)
+		case zones[d.ProxyZone]:
+			return fmt.Errorf("domains[%d]: proxy_zone %s is listed twice", i, d.ProxyZone)
+		}
+		hosts[d.APIHost] = true
+		zones[d.ProxyZone] = true
+	}
+	return nil
 }
 
 // APISocketPath is the unix socket for the local control API. Defaults to

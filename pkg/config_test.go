@@ -389,3 +389,43 @@ func TestRateLimitsValidate(t *testing.T) {
 		}
 	}
 }
+
+// The single-name domain form keeps working and folds into domains; the two
+// forms together, or an entry that can't be served, refuse to start.
+func TestNormalizeDomains(t *testing.T) {
+	for _, tc := range []struct {
+		yaml  string
+		hosts []string
+	}{
+		{"", nil},
+		{"domain: {api_host: api.a.sh, proxy_zone: a.sh, tls_cert: c, tls_key: k}", []string{"api.a.sh"}},
+		{"domains: [{api_host: api.a.sh, proxy_zone: a.sh, tls_cert: c, tls_key: k}, {api_host: api.b.dev, proxy_zone: b.dev, acme_email: x@b.dev}]", []string{"api.a.sh", "api.b.dev"}},
+		{"domain: {api_host: api.a.sh, proxy_zone: a.sh, acme_email: x@a.sh}\ndomains: [{api_host: api.b.dev, proxy_zone: b.dev, acme_email: x@b.dev}]", nil},
+		{"domains: [{api_host: api.a.sh, tls_cert: c, tls_key: k}]", nil},
+		{"domains: [{api_host: api.a.sh, proxy_zone: a.sh, tls_cert: c}]", nil},
+		{"domains: [{api_host: api.a.sh, proxy_zone: a.sh}]", nil},
+		{"domains: [{api_host: api.a.sh, proxy_zone: a.sh, acme_email: x}, {api_host: api.a.sh, proxy_zone: b.sh, acme_email: x}]", nil},
+		{"domains: [{api_host: api.a.sh, proxy_zone: a.sh, acme_email: x}, {api_host: api.b.sh, proxy_zone: a.sh, acme_email: x}]", nil},
+	} {
+		var c Config
+		if err := yaml.Unmarshal([]byte(tc.yaml), &c); err != nil {
+			t.Fatal(err)
+		}
+		err := c.NormalizeDomains()
+		ok := tc.yaml == "" || tc.hosts != nil
+		if (err == nil) != ok {
+			t.Errorf("%q: NormalizeDomains() = %v, want ok=%v", tc.yaml, err, ok)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		var hosts []string
+		for _, d := range c.Domains {
+			hosts = append(hosts, d.APIHost)
+		}
+		if c.Domain != nil || strings.Join(hosts, ",") != strings.Join(tc.hosts, ",") {
+			t.Errorf("%q: Domain=%v Domains=%v, want domains %v", tc.yaml, c.Domain, hosts, tc.hosts)
+		}
+	}
+}

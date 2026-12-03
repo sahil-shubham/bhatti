@@ -150,8 +150,7 @@ type Server struct {
 	endEventStreams context.CancelFunc
 
 	// Public proxy (set via options)
-	proxyZone       string              // e.g. "bhatti.sh"
-	apiHost         string              // e.g. "api.bhatti.sh" (must be under proxyZone)
+	domains         []Domain            // domain mode's public names; empty outside domain mode
 	defaultEgress   string              // posture for creates that don't name one; "" = none
 	loharPath       string              // guest agent written into pulled/imported OCI images
 	publicProxyAddr string              // e.g. "host:8443" (for URL generation)
@@ -315,14 +314,57 @@ func (s *Server) TouchActivity(engineID string) {
 // ServerOption configures the server.
 type ServerOption func(*Server)
 
-// WithProxyZone sets the subdomain zone for published sandbox ports.
-func WithProxyZone(zone string) ServerOption {
-	return func(s *Server) { s.proxyZone = zone }
+// Domain is one public name the daemon answers to in domain mode: the API host
+// and the zone its published aliases live under (<alias>.<zone>).
+type Domain struct {
+	APIHost   string
+	ProxyZone string
 }
 
-// WithAPIHost sets the hostname for the authenticated API.
-func WithAPIHost(host string) ServerOption {
-	return func(s *Server) { s.apiHost = host }
+// WithDomains turns on domain mode for these names. URLs the API returns use
+// the domain the request arrived on, or the first for requests on none of
+// them (the unix socket).
+func WithDomains(domains ...Domain) ServerOption {
+	return func(s *Server) { s.domains = domains }
+}
+
+// domainFor is the domain whose API host r arrived on, else the first; the
+// zero Domain outside domain mode.
+func (s *Server) domainFor(r *http.Request) Domain {
+	host := stripPort(r.Host)
+	for _, d := range s.domains {
+		if d.APIHost == host {
+			return d
+		}
+	}
+	if len(s.domains) > 0 {
+		return s.domains[0]
+	}
+	return Domain{}
+}
+
+func (s *Server) isAPIHost(host string) bool {
+	for _, d := range s.domains {
+		if d.APIHost == host {
+			return true
+		}
+	}
+	return false
+}
+
+// aliasFor returns the alias a host names under the longest zone it falls in.
+func (s *Server) aliasFor(host string) (string, bool) {
+	zone := ""
+	for _, d := range s.domains {
+		if len(d.ProxyZone) > len(zone) && strings.HasSuffix(host, "."+d.ProxyZone) {
+			zone = d.ProxyZone
+		}
+	}
+	if zone == "" {
+		return "", false
+	}
+	alias := strings.TrimSuffix(host, "."+zone)
+	return alias, alias != ""
 }
 
 // WithPublicProxyAddr sets the address used for generating public URLs.
@@ -411,11 +453,10 @@ func (s *Server) SetPublicProxy(h *PublicProxyHandler) { s.publicProxy = h }
 // Checks in-memory route cache first to avoid SQLite queries from
 // unauthenticated TLS handshakes (DoS protection).
 func (s *Server) HostPolicy(ctx context.Context, host string) error {
-	if host == s.apiHost {
+	if s.isAPIHost(host) {
 		return nil
 	}
-	if s.proxyZone != "" && strings.HasSuffix(host, "."+s.proxyZone) {
-		alias := strings.TrimSuffix(host, "."+s.proxyZone)
+	if alias, ok := s.aliasFor(host); ok {
 		// Fast path: check in-memory route cache
 		if s.publicProxy != nil {
 			if _, ok := s.publicProxy.routeCache.Get(alias); ok {
@@ -1010,15 +1051,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// header. The API host and localhost go through the API chain.
 	// Requests on the local unix control socket are API calls by construction
 	// (the CLI sends Host "unix"), so they skip Host routing entirely.
-	if s.proxyZone != "" && !viaUnixSocket(r) {
+	if len(s.domains) > 0 && !viaUnixSocket(r) {
 		host := stripPort(r.Host)
 
-		// Check the API host BEFORE the proxy zone match because api.bhatti.sh
-		// also matches *.bhatti.sh when the proxy zone is bhatti.sh.
-		if host == s.apiHost || host == "localhost" || host == "127.0.0.1" {
+		// Check the API hosts BEFORE the proxy zones because api.bhatti.sh
+		// also matches *.bhatti.sh when a proxy zone is bhatti.sh.
+		if s.isAPIHost(host) || host == "localhost" || host == "127.0.0.1" {
 			// an API request
-		} else if strings.HasSuffix(host, "."+s.proxyZone) {
-			alias := strings.TrimSuffix(host, "."+s.proxyZone)
+		} else if alias, ok := s.aliasFor(host); ok {
 			if s.publicProxy != nil {
 				s.publicProxy.proxyToAlias(w, r, alias, r.URL.Path)
 			} else {

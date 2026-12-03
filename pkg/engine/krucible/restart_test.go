@@ -209,7 +209,7 @@ func TestKrucibleServerRestartKeepsSandboxes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("store: %v", err)
 		}
-		srv := server.New(eng, st, dbDir, server.WithProxyZone("test.sh"), server.WithAPIHost("api.test.sh"))
+		srv := server.New(eng, st, dbDir, server.WithDomains(server.Domain{APIHost: "api.test.sh", ProxyZone: "test.sh"}))
 		srv.SetPublicProxy(server.NewPublicProxyHandler(eng, st, srv.ResumeSem(), srv.TouchActivity, srv.EnsureHot))
 		srv.RecoverSandboxes(context.Background())
 		return &daemon{srv: srv, st: st, ts: httptest.NewServer(srv)}

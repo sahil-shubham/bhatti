@@ -85,7 +85,7 @@ func newKrucibleEngine(cfg *pkg.Config) (engine.Engine, error) {
 	}
 
 	daemonListen := []string{cfg.Listen, cfg.PublicProxyListen}
-	if cfg.Domain != nil {
+	if len(cfg.Domains) > 0 {
 		// Domain mode listens on wildcard :443/:80; netd also snapshots every
 		// host interface address so either listener stays unreachable to guests.
 		daemonListen = []string{":443", ":80"}

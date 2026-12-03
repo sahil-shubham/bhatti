@@ -72,6 +72,7 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	if sb == nil {
 		return
 	}
+	zone := s.domainFor(r).ProxyZone
 
 	var req struct {
 		Port  int    `json:"port"`
@@ -120,7 +121,7 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 							"sandbox_id": sb.ID,
 							"port":       r.Port,
 							"alias":      r.Alias,
-							"url":        publishedURL(r.Alias, s.proxyZone, s.publicProxyAddr),
+							"url":        publishedURL(r.Alias, zone, s.publicProxyAddr),
 							"created_at": r.CreatedAt,
 						})
 						return
@@ -137,14 +138,14 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	s.RecordEvent(store.Event{
 		Type: "publish.created", UserID: user.ID, SandboxID: sb.ID,
 		Meta: map[string]any{"sandbox": sb.Name, "port": req.Port, "alias": alias,
-			"url": publishedURL(alias, s.proxyZone, s.publicProxyAddr)},
+			"url": publishedURL(alias, zone, s.publicProxyAddr)},
 	})
 	resp := map[string]interface{}{
 		"id":         rule.ID,
 		"sandbox_id": sb.ID,
 		"port":       rule.Port,
 		"alias":      alias,
-		"url":        publishedURL(alias, s.proxyZone, s.publicProxyAddr),
+		"url":        publishedURL(alias, zone, s.publicProxyAddr),
 		"created_at": rule.CreatedAt,
 	}
 	if warning := s.idleStopWarning(sb); warning != "" {
@@ -179,9 +180,10 @@ func (s *Server) handleListPublishRules(w http.ResponseWriter, r *http.Request) 
 		store.PublishRule
 		URL string `json:"url"`
 	}
+	zone := s.domainFor(r).ProxyZone
 	resp := make([]ruleResp, len(rules))
 	for i, r := range rules {
-		resp[i] = ruleResp{PublishRule: r, URL: publishedURL(r.Alias, s.proxyZone, s.publicProxyAddr)}
+		resp[i] = ruleResp{PublishRule: r, URL: publishedURL(r.Alias, zone, s.publicProxyAddr)}
 	}
 	writeJSON(w, 200, resp)
 }
