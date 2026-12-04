@@ -16,7 +16,7 @@ From the repository root:
 GOOS=linux GOARCH=amd64 go build \
   -ldflags "-X main.buildSHA=$(git rev-parse HEAD)" \
   -o /var/tmp/bench-load ./bench/load
-scp /var/tmp/bench-load root@agni-02:/var/tmp/bench-load
+scp /var/tmp/bench-load root@agni-01:/var/tmp/bench-load
 ```
 
 On the server, use a *dedicated* account, **not** an administrator token. Create
@@ -30,7 +30,7 @@ bhatti user list --json   # note bench's user ID for optional -owner-id
 
 The key must not be included in a script or a results file. Use `-token-file
 /var/tmp/bench-key` rather than `-token`; `BHATTI_TOKEN` is also accepted. All
-examples below assume the following run prefix **on agni-02**, using that bench
+examples below assume the following run prefix **on the server** (agni-01), using that bench
 account:
 
 ```sh
@@ -40,8 +40,8 @@ $B baseline $COMMON -cli /usr/local/bin/bhatti
 ```
 
 The default result parent is `results/` relative to the working directory;
-**on agni-02 always pass** `-out /var/tmp/bench-results` so all scratch files
-stay under `/var/tmp/bench-*`. `-api https://agni-02.karkhana.dev` also works,
+**on the server always pass** `-out /var/tmp/bench-results` so all scratch files
+stay under `/var/tmp/bench-*`. `-api https://api.bhatti.sh` also works,
 but then API TLS/network RTT is included. Never supply the published alias as
 `-api`; the daemon API and public proxy route by hostname. The bearer key is
 required even over the owner-only socket. A snapshot does not require a
@@ -77,7 +77,7 @@ For short acceptance runs use `-n`/`-levels 1`/`-aliases 1`/`-fan-in 2`,
 | `ci` | `$B ci $COMMON -snapshot <name> -cmd '<...>' -levels 1,2,3,4,6 -cmd-timeout 30m` | A barrier starts L workers; each resumes the caller's existing memory snapshot, runs `/bin/sh -c <cmd>`, and destroys its sandbox. Reports resume, command and end-to-end latency, batch wall and host CPU/memory per level-round. The source snapshot is never modified or deleted. |
 | `exec` | `$B exec $COMMON -n 10 -c 4 -duration 60s` | N hot sandboxes × C independent persistent-client exec loops; successful and attempted ops/s plus latency/error distribution during the active window. |
 | `swarm` | `$B swarm $COMMON -n 10 -duration 600s -k 5 -think 200ms` | Each agent repeats create, k execs, 100 KiB file write and verified read, every third **successful create** loop fork+exec, then destroys the fork and parent. Attempted vs successful loop throughput, failures, randomized think delay up to `-think`. |
-| `proxy` | `$B proxy $COMMON -domain agni-02.karkhana.dev -levels 1,10,50 -duration 15s -fan-in 100 -aliases 10` | Browser-tier Node HTTP server published on port 3000: sustained public TLS keep-alive load with C clients **for each level**, then 100 simultaneous requests to one stopped alias, then one simultaneous request to each of 10 stopped aliases. Record HTTP errors/429s as failures, not completed requests. |
+| `proxy` | `$B proxy $COMMON -domain bhatti.sh -levels 1,10,50 -duration 15s -fan-in 100 -aliases 10` | Browser-tier Node HTTP server published on port 3000: sustained public TLS keep-alive load with C clients **for each level**, then 100 simultaneous requests to one stopped alias, then one simultaneous request to each of 10 stopped aliases. Record HTTP errors/429s as failures, not completed requests. |
 | `net` | `$B net $COMMON -levels 1,5,10 -connect-samples 30 -net-timeout 30s` | 100 MiB public download from each guest at each N, guest-measured `curl` bytes/s and aggregate MB/s; guest-side TCP connect latency samples to `1.1.1.1:443`; one sibling-only browser pair streams data over their guest IPs. Guest **setup** creates are paced to stay below the owner's create limit; one bounded download per guest/level, **not** a `-duration` steady loop. |
 | `density` | `$B density $COMMON -n 30 -step 10` | Creates minimal VMs with quota-paced setup and refreshes them with `/bin/true` before each all-hot capture at 10/20/30 (earlier VMs would otherwise warm while the later ones are created). Then leaves **all** idle until they report thermal warm (max 2 min), and captures warm PSS, available RAM, per-VM distribution and per-step creation latency. |
 

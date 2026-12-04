@@ -322,9 +322,9 @@ func TestForwardFailsFastAndReleasesAllBoundPorts(t *testing.T) {
 }
 
 func TestTunnelEndpointUsesWSSForRemoteHTTPS(t *testing.T) {
-	setForwardEndpoint(t, "https://agni-02.karkhana.dev/", "test-token")
+	setForwardEndpoint(t, "https://api.example.com/", "test-token")
 	endpoint, err := tunnelEndpoint("spc-dev", 5174)
-	if err != nil || endpoint != "wss://agni-02.karkhana.dev/sandboxes/spc-dev/tunnel?port=5174" {
+	if err != nil || endpoint != "wss://api.example.com/sandboxes/spc-dev/tunnel?port=5174" {
 		t.Fatalf("tunnel endpoint = %q, %v", endpoint, err)
 	}
 }

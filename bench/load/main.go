@@ -227,7 +227,7 @@ func parseFlags(scenario string, args []string) (options, error) {
 	fs.StringVar(&cfg.tier, "tier", cfg.tier, "rootfs tier")
 	fs.StringVar(&cfg.image, "image", "", "create from image (optional)")
 	fs.StringVar(&cfg.network, "network", cfg.network, "network policy (net sibling test uses allow-siblings)")
-	fs.StringVar(&cfg.domain, "domain", "", "public proxy zone (e.g. agni-02.karkhana.dev)")
+	fs.StringVar(&cfg.domain, "domain", "", "public proxy zone (e.g. bhatti.sh)")
 	fs.StringVar(&cfg.url, "url", cfg.url, "public download URL for net scenario")
 	fs.StringVar(&cfg.levels, "levels", cfg.levels, "comma-separated concurrency levels (ramp/ci; proxy hot counts; net guest counts)")
 	fs.StringVar(&cfg.op, "op", cfg.op, "ramp operation: create|fork|resume|wake")
