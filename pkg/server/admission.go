@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/sahil-shubham/bhatti/pkg/store"
@@ -194,11 +196,65 @@ func (s *Server) placementCandidates(ctx context.Context, p *placementRequest, c
 		}
 		return store.Place(nil, nil, c)
 	}
+	// A burst of creates reads the same load before any of its reservations
+	// commits, so every request picked the same least-loaded member. Choices
+	// are made one at a time and counted until the replica can show them.
+	s.placing.mu.Lock()
+	defer s.placing.mu.Unlock()
 	load, err := s.store.NodeLoad(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return store.Place(p.members, load, c)
+	counted := make(map[string]store.NodeLoad, len(load))
+	maps.Copy(counted, load)
+	s.placing.addTo(counted, time.Now())
+	nodes, err := store.Place(p.members, counted, c)
+	if err == nil && len(nodes) == 0 {
+		// A choice can be counted twice for a moment; that may order members,
+		// never refuse a request the committed load still has room for.
+		nodes, err = store.Place(p.members, load, c)
+	}
+	if err == nil && len(nodes) > 0 {
+		s.placing.record(nodes[0], c.CPUs, c.MemoryMB, time.Now())
+	}
+	return nodes, err
+}
+
+// inflightPlacements remembers this ingress's recent placement choices. A
+// choice is visible in NodeLoad once its reservation commits, normally within
+// milliseconds; until it expires it may be counted twice, which only makes
+// the next choice slightly more even.
+type inflightPlacements struct {
+	mu      sync.Mutex
+	entries []inflightPlacement
+}
+
+type inflightPlacement struct {
+	node     string
+	cpus     float64
+	memoryMB int
+	at       time.Time
+}
+
+const inflightPlacementTTL = 3 * time.Second
+
+func (f *inflightPlacements) addTo(load map[string]store.NodeLoad, now time.Time) {
+	live := f.entries[:0]
+	for _, e := range f.entries {
+		if now.Sub(e.at) >= inflightPlacementTTL {
+			continue
+		}
+		live = append(live, e)
+		l := load[e.node]
+		l.VCPUs += max(e.cpus, 1)
+		l.MemoryMB += e.memoryMB
+		load[e.node] = l
+	}
+	f.entries = live
+}
+
+func (f *inflightPlacements) record(node string, cpus float64, memoryMB int, now time.Time) {
+	f.entries = append(f.entries, inflightPlacement{node: node, cpus: cpus, memoryMB: memoryMB, at: now})
 }
 
 func (s *Server) writeReservationError(w http.ResponseWriter, r *http.Request, sb *store.Sandbox, returnExisting bool, err error) {

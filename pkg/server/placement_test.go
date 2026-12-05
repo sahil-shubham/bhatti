@@ -153,6 +153,36 @@ func assertPlacementOwner(t *testing.T, ctx context.Context, m *placementTestMem
 	}
 }
 
+// A burst of creates through one ingress must spread like the same creates one at a time, not all land on whichever
+// member looked least loaded before any of them committed.
+func TestClusterPlacementBurstSpreadsAcrossMembers(t *testing.T) {
+	t.Parallel()
+	ctx, a, b := newPlacementPair(t, false, nil)
+	const burst = 6
+	var wg sync.WaitGroup
+	codes := make([]int, burst)
+	for i := range burst {
+		wg.Go(func() {
+			resp := admissionRequest(a.srv, ctx, http.MethodPost, "/sandboxes", `{"name":"burst-`+string(rune('a'+i))+`","cpus":2,"memory_mb":1024}`)
+			codes[i] = resp.Code
+		})
+	}
+	wg.Wait()
+	counts := map[string]int{}
+	for i := range burst {
+		if codes[i] != http.StatusCreated {
+			t.Fatalf("create %d: %d", i, codes[i])
+		}
+		sb, err := a.store.GetActiveSandboxByName(ctx, "owner", "burst-"+string(rune('a'+i)))
+		placementMust(t, err)
+		counts[sb.Node]++
+	}
+	// Equal threads and budgets: an even split, give or take one.
+	if d := counts[a.name] - counts[b.name]; d < -1 || d > 1 {
+		t.Fatalf("burst of %d placed %v, want an even split", burst, counts)
+	}
+}
+
 func TestClusterPlacementCreateAndResourceConstraints(t *testing.T) {
 	t.Parallel()
 	ctx, a, b := newPlacementPair(t, false, nil)

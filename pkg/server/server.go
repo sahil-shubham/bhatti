@@ -99,6 +99,7 @@ type Server struct {
 	dataDir     string // path to data directory (for age.key)
 	nodeName    string
 	admission   pkg.AdmissionConfig
+	placing     inflightPlacements
 	mountRoots  []string // configured roots for live host-directory binds; nil disables mounts
 	configPath  string   // primary loaded server config, for diagnostics
 	configPaths []string // all files read by the daemon, protected from live mounts
