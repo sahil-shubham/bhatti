@@ -14,7 +14,7 @@ jobs:
   test:
     name: Build & Test
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -35,9 +35,10 @@ jobs:
         # manager, route-cache LRU under churn, rate-limiter eviction.
         # cmd/lohar is excluded here: it has its own steps below (the whole
         # suite, unprivileged and as root), because part of it needs root.
-        # Timeout bumped to 240s — -race adds ~2× overhead on the
-        # SQLite-backed store tests.
-        run: go test -race $(go list ./... | grep -v cmd/lohar) -count=1 -timeout=240s
+        # The timeout is per package: -race roughly doubles the SQLite-backed
+        # store and server tests, and the server's in-process cluster tests
+        # (several replicated members per test) take minutes on their own.
+        run: go test -race $(go list ./... | grep -v cmd/lohar) -count=1 -timeout=600s
 
       # cmd/lohar is the guest's PID 1, where a data race can end in a kernel
       # panic, so its whole suite runs under -race, not a subset. Tests that
