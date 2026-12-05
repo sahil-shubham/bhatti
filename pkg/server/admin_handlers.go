@@ -61,7 +61,9 @@ func (s *Server) handleTemplateCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTemplateGet(w http.ResponseWriter, r *http.Request) {
-	t, err := s.store.GetTemplate(r.Context(), r.PathValue("id"))
+	t, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.Template, error) {
+		return s.store.GetTemplate(ctx, r.PathValue("id"))
+	})
 	if err != nil {
 		errResp(w, 404, "not found")
 		return
@@ -172,7 +174,7 @@ func (s *Server) handleImageList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleImageGet(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
-	img, err := s.store.GetImage(r.Context(), user.ID, r.PathValue("name"))
+	img, err := s.lookupImage(r, user.ID, r.PathValue("name"))
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
@@ -185,12 +187,23 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	unlock := s.lockImage(user.ID, name)
 	defer unlock()
-	img, err := s.store.GetImage(r.Context(), user.ID, name)
+	img, err := s.lookupImage(r, user.ID, name)
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
 	}
-	if err := s.store.DeleteImage(r.Context(), user.ID, name); err != nil {
+	if s.forwarder != nil {
+		if img.UserID != user.ID {
+			errRespInternal(w, r, "delete image failed", fmt.Errorf("image %q not found: %w", name, store.ErrNotFound))
+			return
+		}
+		// A different member may have since claimed the name; only the
+		// registration we routed to this engine can be removed here.
+		err = s.store.DeleteImageByID(r.Context(), img.ID)
+	} else {
+		err = s.store.DeleteImage(r.Context(), user.ID, name)
+	}
+	if err != nil {
 		errRespInternal(w, r, "delete image failed", err)
 		return
 	}
@@ -226,7 +239,9 @@ func (s *Server) handleSnapshotList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSnapshotGet(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	name := r.PathValue("name")
-	snap, err := s.store.GetSnapshot(r.Context(), user.ID, name)
+	snap, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SnapshotRecord, error) {
+		return s.store.GetSnapshot(ctx, user.ID, name)
+	})
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
@@ -237,16 +252,14 @@ func (s *Server) handleSnapshotGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	name := r.PathValue("name")
-	snap, err := s.store.GetSnapshot(r.Context(), user.ID, name)
+	snap, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SnapshotRecord, error) {
+		return s.store.GetSnapshot(ctx, user.ID, name)
+	})
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
 	}
-	// An engine whose snapshot disks other disks are layered over removes the
-	// files itself, and refuses while any are: before the record goes, so a
-	// refusal leaves the snapshot whole.
-	snapDir := filepath.Dir(snap.MemPath)
-	removed, err := s.removeSnapshotFiles(r.Context(), snapDir)
+	err = s.deleteSnapshot(r.Context(), snap)
 	if errors.Is(err, engine.ErrSnapshotInUse) {
 		errResp(w, 409, err.Error())
 		return
@@ -254,13 +267,6 @@ func (s *Server) handleSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		errRespInternal(w, r, "delete snapshot failed", err)
 		return
-	}
-	if err := s.store.DeleteSnapshot(r.Context(), user.ID, name); err != nil {
-		errRespInternal(w, r, "delete snapshot failed", err)
-		return
-	}
-	if !removed {
-		os.RemoveAll(snapDir)
 	}
 	slog.Info("snapshot.deleted", "name", name, "user", user.Name)
 	s.RecordEvent(store.Event{
@@ -270,12 +276,61 @@ func (s *Server) handleSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"status": "deleted"})
 }
 
+func (s *Server) deleteSnapshot(ctx context.Context, snap *store.SnapshotRecord) error {
+	var tracked bool
+	if s.clusterBarrier != nil {
+		members, err := s.store.ListMembers(ctx)
+		if err != nil {
+			return err
+		}
+		tracked, err = s.store.SnapshotCopiesAvailable(ctx)
+		if err != nil {
+			return err
+		}
+		remote := snap.Node != "" && snap.Node != s.nodeName
+		for _, m := range members {
+			remote = remote || m.Role == "member" && m.Name != s.nodeName
+		}
+		if remote {
+			if !tracked {
+				return &store.ClusterUpgradePending{Type: "snapshot.tombstone", Version: 1, Cause: errors.New("snapshot copy schema is not installed")}
+			}
+			return s.store.TombstoneSnapshot(ctx, snap.ID, false)
+		}
+	}
+
+	// On one machine, an in-use refusal leaves the snapshot whole and a
+	// successful delete releases the name before answering, as before.
+	dir := s.localSnapshotDir(snap)
+	removed, err := s.removeSnapshotFiles(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if tracked {
+		if !removed {
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
+		}
+		return s.store.TombstoneSnapshot(ctx, snap.ID, true)
+	}
+	if err := s.store.DeleteSnapshot(ctx, snap.UserID, snap.Name); err != nil {
+		return err
+	}
+	if !removed {
+		os.RemoveAll(dir)
+	}
+	return nil
+}
+
 // --- Tasks (v0.3) ---
 
 func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	user := UserFromContext(r.Context())
-	task, err := s.store.GetTask(r.Context(), id)
+	task, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.TaskRecord, error) {
+		return s.store.GetTask(ctx, id)
+	})
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
@@ -290,7 +345,9 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	user := UserFromContext(r.Context())
-	task, err := s.store.GetTask(r.Context(), id)
+	task, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.TaskRecord, error) {
+		return s.store.GetTask(ctx, id)
+	})
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
@@ -376,7 +433,7 @@ func (s *Server) handleSandboxCheckpoint(w http.ResponseWriter, r *http.Request)
 	}
 
 	manifestJSON, _ := json.Marshal(manifestIface)
-	snap := newSnapshotRecord(user.ID, req.Name, sb.ID, filepath.Join(snapDir, req.Name), manifestJSON)
+	snap, size := newSnapshotRecord(user.ID, req.Name, sb.ID, filepath.Join(snapDir, req.Name), manifestJSON)
 	// What a resume can't read back from the engine's manifest, and the CA and
 	// placeholders a memory snapshot's guest carries: the source may be gone
 	// by the time anyone resumes. A filesystem snapshot cold-boots a fresh
@@ -391,7 +448,14 @@ func (s *Server) handleSandboxCheckpoint(w http.ResponseWriter, r *http.Request)
 		snap.Substitution = sub
 	}
 	sizeMB := snap.SizeMB
-	if err := s.store.CreateSnapshot(detached(r.Context()), snap); err != nil {
+	if err := s.recordLocalSnapshot(detached(r.Context()), snap, size); err != nil {
+		if s.clusterBarrier != nil && errors.Is(err, store.ErrConflict) {
+			if cleanupErr := s.deleteLocalSnapshotFiles(detached(r.Context()), s.localSnapshotDir(&snap)); cleanupErr != nil {
+				slog.Warn("snapshot.checkpoint_cleanup_failed", "name", req.Name, "error", cleanupErr)
+			}
+			errResp(w, http.StatusConflict, fmt.Sprintf("snapshot %q already exists", req.Name))
+			return
+		}
 		errRespInternal(w, r, "store snapshot record failed", err)
 		return
 	}
@@ -410,12 +474,13 @@ func (s *Server) handleSandboxCheckpoint(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	snapName := r.PathValue("name")
+	p := placementFrom(r.Context())
 
 	var req struct {
 		Name    string `json:"name"`     // new sandbox name
 		KeepHot bool   `json:"keep_hot"` // never thermal-pause the resumed sandbox
 	}
-	if err := readJSON(r, &req); err != nil {
+	if err := readPlacementJSON(r, &req); err != nil {
 		errResp(w, 400, "invalid json: "+err.Error())
 		return
 	}
@@ -425,9 +490,13 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load snapshot from store
-	snap, err := s.store.GetSnapshot(r.Context(), user.ID, snapName)
+	snap, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SnapshotRecord, error) {
+		return s.store.GetSnapshot(ctx, user.ID, snapName)
+	})
 	if err != nil {
-		errResp(w, 404, err.Error())
+		if !writeClusterError(w, err) {
+			errResp(w, 404, err.Error())
+		}
 		return
 	}
 
@@ -478,13 +547,20 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		ResumeFromManifestJSON(ctx context.Context, snapDir string, manifestJSON []byte, newName, ownerUserID string) (engine.SandboxInfo, error)
 	}
 
-	sr, ok := s.engine.(snapshotResumer)
-	if !ok {
-		errResp(w, 501, "engine does not support snapshot resume")
+	var sr snapshotResumer
+	checkLocal := func() bool {
+		var ok bool
+		if sr, ok = s.engine.(snapshotResumer); !ok {
+			errResp(w, 501, "engine does not support snapshot resume")
+			return false
+		}
+		return true
+	}
+	if p == nil && !checkLocal() {
 		return
 	}
 
-	snapDir := filepath.Dir(snap.MemPath) // e.g. /var/lib/bhatti/snapshots/usr_alice/dev-ready
+	snapDir := s.localSnapshotDir(snap)
 
 	sandboxName := req.Name
 	if sandboxName == "" {
@@ -496,7 +572,26 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		ID: sbID, Name: sandboxName, EngineID: genID(), CreatedBy: user.ID, Node: s.nodeName,
 		KeepHot: req.KeepHot, CPUs: float64(m.Vcpus), MemoryMB: int(m.MemMiB),
 	}
-	if !s.reserveSandbox(w, r, &sb, false) {
+	memory := m.Type != "filesystem"
+	if memory && len(m.NetPolicy) > 0 && string(m.NetPolicy) != "null" {
+		sb.NetPolicy = m.NetPolicy
+	}
+	var constraints store.PlacementConstraints
+	if p != nil {
+		nodes, err := s.store.ReadyCopyNodes(r.Context(), snap.ID)
+		if err != nil {
+			errRespInternal(w, r, "read snapshot placement failed", err)
+			return
+		}
+		for i, node := range nodes {
+			nodes[i] = p.owner(node)
+		}
+		if nodes == nil {
+			nodes = []string{} // a tracked snapshot without a ready copy cannot run
+		}
+		constraints.ReadyCopyNodes = nodes
+	}
+	if !s.placeSandbox(w, r, &sb, constraints, false, checkLocal) {
 		return
 	}
 	var info engine.SandboxInfo
@@ -520,7 +615,6 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	memory := m.Type != "filesystem"
 	// What the new sandbox is told about its source, and where that came from:
 	// the snapshot's own record or, for one taken before snapshots recorded
 	// their source, the live source (if it still exists). Never both.
@@ -534,18 +628,21 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 	sb.EngineID, sb.Status, sb.IP = info.EngineID, info.Status, info.IP
 	sb.EngineMeta = json.RawMessage("{}")
 	sb.DiskSizeMB, sb.Image, sb.HasInit = source.DiskSizeMB, source.Image, source.HasInit
-	if memory && len(m.NetPolicy) > 0 && string(m.NetPolicy) != "null" {
-		sb.NetPolicy = m.NetPolicy // the restore runs under the source's egress policy
-	}
 
 	// Create volume_attachments for volumes in the snapshot manifest.
 	for _, d := range m.Drives {
 		if d.Role != "volume" || d.Name == "" {
 			continue
 		}
-		if _, err := s.store.GetPersistentVolume(r.Context(), user.ID, d.Name); err != nil {
+		vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, d.Name)
+		if err != nil {
 			slog.Warn("snapshot resume: volume not found in store",
 				"volume", d.Name, "sandbox", sbID)
+			continue
+		}
+		// The snapshot carries its own frozen disk. A replica can restore
+		// that disk but cannot claim an attachment to a foreign live volume.
+		if p != nil && p.owner(vol.Node) != sb.Node {
 			continue
 		}
 		mount := d.Mount
@@ -687,7 +784,7 @@ func (s *Server) handleImagePull(w http.ResponseWriter, r *http.Request) {
 		sizeMB := int(config.TotalSize / 1024 / 1024)
 
 		img := store.ImageRecord{
-			ID: genID(), UserID: user.ID, Name: req.Name,
+			ID: genID(), UserID: user.ID, Name: req.Name, Node: s.nodeName,
 			Source:        "oci:" + req.Ref,
 			FilePath:      outputPath,
 			SizeMB:        sizeMB,
@@ -771,7 +868,7 @@ func (s *Server) handleImageImport(w http.ResponseWriter, r *http.Request) {
 	sizeMB := int(config.TotalSize / 1024 / 1024)
 
 	img := store.ImageRecord{
-		ID: genID(), UserID: user.ID, Name: name,
+		ID: genID(), UserID: user.ID, Name: name, Node: s.nodeName,
 		Source:        "import:" + name,
 		FilePath:      outputPath,
 		SizeMB:        sizeMB,
@@ -862,7 +959,7 @@ func (s *Server) handleSandboxSaveImage(w http.ResponseWriter, r *http.Request) 
 	}
 
 	img := store.ImageRecord{
-		ID: genID(), UserID: user.ID, Name: req.Name,
+		ID: genID(), UserID: user.ID, Name: req.Name, Node: s.nodeName,
 		Source:   "saved:" + sb.ID,
 		FilePath: outputPath, SizeMB: sizeMB,
 		CreatedAt: time.Now(),

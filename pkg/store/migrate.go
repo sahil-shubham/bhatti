@@ -37,6 +37,9 @@ var migrations = []migration{
 	{"sandbox events owned", migrateSandboxEventOwners},
 	{"node ownership", migrateNodeOwnership},
 	{"cluster membership and join tokens", migrateClusterMembership},
+	{"snapshot copy ownership", migrateSnapshotCopies},
+	{"member capacity, reservation leases and image ownership", migratePlacement},
+	{"sandbox tombstones", migrateSandboxTombstones},
 }
 
 // errSchemaNewer marks a database that a newer build has migrated past the
@@ -704,5 +707,34 @@ func migrateClusterMembership(ctx context.Context, tx *sql.Tx) error {
 			expires_at TEXT NOT NULL,
 			used_at TEXT
 		)`,
+	})
+}
+
+const placementSchemaVersion = 9
+
+func migratePlacement(ctx context.Context, tx *sql.Tx) error {
+	return execAll(ctx, tx, []string{
+		`ALTER TABLE members ADD COLUMN threads INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE members ADD COLUMN memory_mb INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE members ADD COLUMN vcpu_budget INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE members ADD COLUMN memory_budget_mb INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE members ADD COLUMN down INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE members ADD COLUMN down_since DATETIME`,
+		`ALTER TABLE sandboxes ADD COLUMN lease_expires TEXT`,
+		`CREATE INDEX idx_sandboxes_reservation_expiry ON sandboxes(lease_expires) WHERE status = 'creating'`,
+		`ALTER TABLE images ADD COLUMN node TEXT NOT NULL DEFAULT ''`,
+		// The founder's files were inherited at cluster init, not copied to joiners.
+		`UPDATE images SET node = COALESCE(
+			(SELECT NULLIF(sandboxes.node, '') FROM sandboxes WHERE images.source = 'saved:' || sandboxes.id),
+			` + originalMemberSQL + `, '') WHERE source != 'built-in'`,
+	})
+}
+
+func migrateSandboxTombstones(ctx context.Context, tx *sql.Tx) error {
+	return execAll(ctx, tx, []string{
+		`DROP INDEX idx_sandboxes_user_name`,
+		`CREATE UNIQUE INDEX idx_sandboxes_user_name ON sandboxes(created_by, name)
+			WHERE status NOT IN ('destroyed', 'destroying')`,
+		`CREATE INDEX idx_sandboxes_tombstone_node ON sandboxes(node) WHERE status = 'destroying'`,
 	})
 }

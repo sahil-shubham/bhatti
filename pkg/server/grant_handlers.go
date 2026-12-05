@@ -364,7 +364,9 @@ func (s *Server) handleSecretGrantCreate(w http.ResponseWriter, r *http.Request)
 		errResp(w, 400, "invalid json: "+err.Error())
 		return
 	}
-	if _, err := s.store.GetSecret(r.Context(), user.ID, name); err != nil {
+	if _, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SecretRecord, error) {
+		return s.store.GetSecret(ctx, user.ID, name)
+	}); err != nil {
 		errResp(w, 404, fmt.Sprintf("secret %q not found", name))
 		return
 	}
@@ -375,6 +377,10 @@ func (s *Server) handleSecretGrantCreate(w http.ResponseWriter, r *http.Request)
 	}
 	sb := s.getUserSandbox(w, r, req.Sandbox)
 	if sb == nil {
+		return
+	}
+	if f := s.forwarder; f != nil && sb.Node != "" && sb.Node != f.Self() {
+		writeMisdirected(w, r)
 		return
 	}
 	hosts, err := grantHosts(req.Hosts, sandboxEgress(sb))
@@ -433,7 +439,9 @@ func (s *Server) handleSecretGrants(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSecretGrantRevoke(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	user := UserFromContext(r.Context())
-	g, err := s.store.GetSecretGrant(r.Context(), user.ID, id)
+	g, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SecretGrant, error) {
+		return s.store.GetSecretGrant(ctx, user.ID, id)
+	})
 	if err != nil {
 		errResp(w, 404, fmt.Sprintf("grant %q not found", id))
 		return

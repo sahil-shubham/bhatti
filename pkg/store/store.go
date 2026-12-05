@@ -20,13 +20,14 @@ import (
 type Store struct {
 	// Hold the read side through the last row or transaction, not just
 	// while loading db: restore has to close the old pool before renaming.
-	dbMu        sync.RWMutex
-	db          *sql.DB
-	closed      bool
-	path        string
-	replicator  Replicator
-	proposer    string
-	commandGate atomic.Pointer[func(string, int) error]
+	dbMu                sync.RWMutex
+	db                  *sql.DB
+	closed              bool
+	path                string
+	replicator          Replicator
+	proposer            string
+	commandGate         atomic.Pointer[func(string, int) error]
+	publicRoutesChanged atomic.Pointer[func(PublicRouteChange)]
 }
 
 // New opens (or creates) the SQLite database and brings its schema up to date

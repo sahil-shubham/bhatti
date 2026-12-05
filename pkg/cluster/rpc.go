@@ -37,10 +37,14 @@ type rpcRequest struct {
 }
 
 type rpcResponse struct {
-	Index  uint64    `json:"index,omitempty"`
-	Result []byte    `json:"result,omitempty"`
-	Role   string    `json:"role,omitempty"`
-	Error  *rpcError `json:"error,omitempty"`
+	Index        uint64    `json:"index,omitempty"`
+	Result       []byte    `json:"result,omitempty"`
+	Role         string    `json:"role,omitempty"`
+	Error        *rpcError `json:"error,omitempty"`
+	CommitIndex  uint64    `json:"commit_index,omitempty"`
+	Term         uint64    `json:"term,omitempty"`
+	Leader       bool      `json:"leader,omitempty"`
+	PublicFenced *bool     `json:"public_fenced,omitempty"`
 }
 
 type rpcError struct {
@@ -90,18 +94,25 @@ func (n *Node) route(ctx context.Context, req rpcRequest) (rpcResponse, error) {
 	if err := n.checkContext(ctx); err != nil {
 		return rpcResponse{}, err
 	}
+	term, local := ctx.Value(localProposalTerm{}).(uint64)
 	// Right after a restart or during an election there is briefly no known leader. Nothing has been sent yet, so
 	// waiting for one is safe and turns a gap of a heartbeat or two into latency instead of a 503. A partitioned
 	// node still gives up after leaderWait.
 	waitUntil := time.Now().Add(leaderWait)
 	for {
 		if n.raft.State() == raft.Leader {
+			if local && n.raft.CurrentTerm() != term {
+				return rpcResponse{}, ErrNoQuorum
+			}
 			// Raft can retain the log data past the request's return, including
 			// after a canceled caller stops waiting for a pending proposal.
 			if req.Op == opPropose {
 				req.Data = bytes.Clone(req.Data)
 			}
 			return n.runLeader(ctx, req)
+		}
+		if local {
+			return rpcResponse{}, ErrNoQuorum
 		}
 		_, leader := n.raft.LeaderWithID()
 		if leader != "" && leader != n.id {
@@ -209,6 +220,13 @@ func (n *Node) handleRPC(conn net.Conn) {
 		} else {
 			resp.Index, _, err = n.appliedThrough(through, n.raft.AppliedIndex())
 			resp.Role = n.role
+			resp.CommitIndex = n.raft.CommitIndex()
+			resp.Term = n.raft.CurrentTerm()
+			resp.Leader = n.raft.State() == raft.Leader
+			if n.role == memberRole {
+				fenced := n.health.publicFenced.Load()
+				resp.PublicFenced = &fenced
+			}
 		}
 	} else {
 		// Serve locally or reject a stale leader hint; avoid forwarding loops

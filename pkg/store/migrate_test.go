@@ -317,7 +317,6 @@ func TestDatabasesFromEveryReleaseConverge(t *testing.T) {
 // has it.
 func TestAnyMissingColumnIsAdded(t *testing.T) {
 	want := schemaOf(t, testStore(t).db)
-	path := filepath.Join(t.TempDir(), "state.db")
 	for _, c := range slices.Concat(originalColumns, laterColumns) {
 		// The secrets table is rebuilt by the next step, and the rebuild
 		// defines its columns; a v2 table without one is not a shape any
@@ -326,10 +325,14 @@ func TestAnyMissingColumnIsAdded(t *testing.T) {
 			continue
 		}
 		t.Run(c.table+"."+c.column, func(t *testing.T) {
-			s, err := New(t.Context(), path)
+			// Start before the later migrations so they can evolve any
+			// indexes the baseline recreates around the missing column.
+			path := filepath.Join(t.TempDir(), "state.db")
+			s, err := open(t.Context(), path, baseline)
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer s.Close()
 			// An index on the column blocks DROP COLUMN; the baseline makes it again.
 			rows, err := s.db.QueryContext(t.Context(),
 				`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql LIKE '%' || ? || '%'`, c.table, c.column)
@@ -353,9 +356,16 @@ func TestAnyMissingColumnIsAdded(t *testing.T) {
 			if _, err := s.db.Exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column); err != nil {
 				t.Fatal(err)
 			}
-			s = reopenFromBeforeTheLadder(t, s, path)
-			defer s.Close()
-			if diff := diffLines(want, schemaOf(t, s.db)); diff != "" {
+			setUserVersion(t, s.db, 0)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			upgraded, err := New(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upgraded.Close()
+			if diff := diffLines(want, schemaOf(t, upgraded.db)); diff != "" {
 				t.Errorf("schema differs from a new database's (- only in a new one, + only in this one):\n%s", diff)
 			}
 		})

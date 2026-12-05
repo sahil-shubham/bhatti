@@ -33,7 +33,7 @@ import (
 func fillRouteCacheTo(rc *routeCache, n int) {
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("alias-%d", i)
-		rc.Set(k, resolvedRoute{sandboxID: k})
+		rc.Set(k, resolvedRoute{sandboxID: k}, rc.epoch.Load())
 	}
 }
 
@@ -44,7 +44,7 @@ func TestRouteCache_SizeBoundEnforced(t *testing.T) {
 
 	// Insert max + 5000 unique aliases. Cache must never exceed max.
 	for i := 0; i < routeCacheMaxSize+5000; i++ {
-		rc.Set(fmt.Sprintf("alias-%d", i), resolvedRoute{sandboxID: "sb"})
+		rc.Set(fmt.Sprintf("alias-%d", i), resolvedRoute{sandboxID: "sb"}, rc.epoch.Load())
 
 		rc.mu.Lock()
 		size := len(rc.entries)
@@ -76,7 +76,7 @@ func TestRouteCache_LRUEvictsLeastRecentlyUsed(t *testing.T) {
 
 	// Insert one more — should evict the now-oldest, which is alias-1
 	// (alias-0 was just touched and is now MRU).
-	rc.Set("alias-new", resolvedRoute{sandboxID: "sb-new"})
+	rc.Set("alias-new", resolvedRoute{sandboxID: "sb-new"}, rc.epoch.Load())
 
 	if _, ok := rc.Get("alias-0"); !ok {
 		t.Fatal("alias-0 was evicted despite being most-recently-used; LRU broken")
@@ -95,10 +95,10 @@ func TestRouteCache_SetExistingMovesToFront(t *testing.T) {
 	fillRouteCacheTo(rc, routeCacheMaxSize)
 
 	// Re-set alias-0 (oldest). It should become MRU.
-	rc.Set("alias-0", resolvedRoute{sandboxID: "sb-updated"})
+	rc.Set("alias-0", resolvedRoute{sandboxID: "sb-updated"}, rc.epoch.Load())
 
 	// Insert a fresh entry to trigger eviction.
-	rc.Set("alias-trigger", resolvedRoute{sandboxID: "sb-trigger"})
+	rc.Set("alias-trigger", resolvedRoute{sandboxID: "sb-trigger"}, rc.epoch.Load())
 
 	// alias-0 should still be present (it was MRU); alias-1 should not.
 	if _, ok := rc.Get("alias-0"); !ok {
@@ -114,8 +114,8 @@ func TestRouteCache_SetExistingMovesToFront(t *testing.T) {
 // only one is updated would silently grow the other unbounded.
 func TestRouteCache_InvalidateRemovesFromBothStructures(t *testing.T) {
 	rc := newRouteCache()
-	rc.Set("a", resolvedRoute{sandboxID: "sb-a"})
-	rc.Set("b", resolvedRoute{sandboxID: "sb-b"})
+	rc.Set("a", resolvedRoute{sandboxID: "sb-a"}, rc.epoch.Load())
+	rc.Set("b", resolvedRoute{sandboxID: "sb-b"}, rc.epoch.Load())
 
 	rc.Invalidate("a")
 
@@ -132,9 +132,9 @@ func TestRouteCache_InvalidateRemovesFromBothStructures(t *testing.T) {
 // same invariant for the sandbox-scoped invalidator.
 func TestRouteCache_InvalidateSandboxRemovesFromBothStructures(t *testing.T) {
 	rc := newRouteCache()
-	rc.Set("a", resolvedRoute{sandboxID: "sb-target"})
-	rc.Set("b", resolvedRoute{sandboxID: "sb-target"})
-	rc.Set("c", resolvedRoute{sandboxID: "sb-other"})
+	rc.Set("a", resolvedRoute{sandboxID: "sb-target"}, rc.epoch.Load())
+	rc.Set("b", resolvedRoute{sandboxID: "sb-target"}, rc.epoch.Load())
+	rc.Set("c", resolvedRoute{sandboxID: "sb-other"}, rc.epoch.Load())
 
 	rc.InvalidateSandbox("sb-target")
 

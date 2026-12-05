@@ -10,6 +10,7 @@ import (
 )
 
 const commandV1 = 1
+const commandV2 = 2
 
 const (
 	cmdCreateSandbox         = "sandbox.create"
@@ -96,6 +97,8 @@ const (
 	cmdStampNode        = "node.stamp"
 
 	cmdMigrate = "store.migrate"
+
+	cmdTombstoneSandbox = "sandbox.tombstone"
 )
 
 type commandKey struct {
@@ -224,6 +227,25 @@ var commandRegistry = map[commandKey]commandHandler{
 	{cmdStampNode, commandV1}:        mutation(applyStampNode),
 
 	{cmdMigrate, commandV1}: mutation(applyMigration),
+
+	{cmdCreateSnapshot, commandV2}:             mutation(applyCreateSnapshotWithCopy),
+	{cmdRegisterSnapshotCopy, commandV1}:       mutation(applyRegisterSnapshotCopy),
+	{cmdBeginSnapshotCopy, commandV1}:          withResult(applyBeginSnapshotCopy),
+	{cmdFinishSnapshotCopy, commandV1}:         mutation(applyFinishSnapshotCopy),
+	{cmdTombstoneSnapshot, commandV1}:          mutation(applyTombstoneSnapshot),
+	{cmdFinishSnapshotCopyDeletion, commandV1}: mutation(applyFinishSnapshotCopyDeletion),
+
+	{cmdSetMemberCapacity, commandV1}:      mutation(applySetMemberCapacity),
+	{cmdSetMemberDown, commandV1}:          mutation(applySetMemberDown),
+	{cmdReserveSandbox, commandV2}:         mutation(applyReservePlacedSandbox),
+	{cmdExpireReservations, commandV1}:     mutation(applyExpireReservations),
+	{cmdCreateImage, commandV2}:            mutation(applyCreateOwnedImage),
+	{cmdStampNode, commandV2}:              mutation(applyStampNodeWithAssets),
+	{cmdAttachPersistentVolume, commandV2}: mutation(applyAttachPlacedVolume),
+
+	{cmdTombstoneSandbox, commandV1}:           mutation(applyTombstoneSandbox),
+	{cmdDeletePersistentVolume, commandV2}:     mutation(applyDeletePersistentVolumeByID),
+	{cmdUpdatePersistentVolumeSize, commandV2}: mutation(applyUpdatePersistentVolumeSizeByID),
 }
 
 // MaxCommandVersions returns the highest supported version of each command.

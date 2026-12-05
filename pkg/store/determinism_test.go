@@ -17,6 +17,7 @@ import (
 func TestStoreMutationDeterminism(t *testing.T) {
 	local, first, second := testStore(t), testStore(t), testStore(t)
 	replicator := &testReplicator{s: first, record: true}
+	local.SetProposer("member-a")
 	first.SetProposer("member-a")
 	first.SetReplicator(replicator)
 	replayStoreMutations(t, local)
@@ -30,7 +31,8 @@ func TestStoreMutationDeterminism(t *testing.T) {
 		if err := json.Unmarshal(entry.data, &c); err != nil {
 			t.Fatal(err)
 		}
-		if c.Header.Proposer != "member-a" || c.Header.Index != 0 || c.Header.Time.Location() != time.UTC {
+		if (c.Header.Proposer != "member-a" && c.Header.Proposer != "member-b") ||
+			c.Header.Index != 0 || c.Header.Time.Location() != time.UTC {
 			t.Fatalf("invalid proposed header: %+v", c.Header)
 		}
 		seen[commandKey{c.Type, c.Version}] = true
@@ -117,6 +119,7 @@ func replayStoreMutations(t *testing.T, s *Store) {
 		CommandVersions: map[string]int{"join_token.consume": 1, "member.upsert": 1}, SchemaVersion: s.SchemaVersion()}))
 	must(s.UpsertMember(ctx, Member{Name: "witness", Address: "witness:7443", Role: "witness"}))
 	must(s.RemoveMember(later, "witness"))
+	must(s.SetMemberCapacity(ctx, "member-a", 24, 65536, 24, 32768))
 	must(s.CreateJoinToken(ctx, "token-hash", "witness", end.In(time.FixedZone("historical", 33))))
 	if role, err := s.ConsumeJoinToken(boundary, "token-hash"); err != nil || role != "witness" {
 		t.Fatalf("consume join token: got %q, %v; want witness", role, err)
@@ -136,6 +139,7 @@ func replayStoreMutations(t *testing.T, s *Store) {
 			EngineMeta: json.RawMessage(`{ "engine": 1 }`), NetPolicy: json.RawMessage(`{ "default": "deny" }`),
 		}))
 	}
+	must(s.propose(ctx, cmdStampNode, commandV1, "member-a", nil))
 	must(s.StampNode(ctx, "member-a"))
 	must(s.ReserveSandbox(ctx, Reservation{ID: "boot", UserID: "usr", Name: "boot", Node: "member-a", MaxSandboxes: 8}))
 	must(s.CommitSandbox(boundary, &Sandbox{ID: "boot", Status: "running"}))
@@ -190,6 +194,16 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	}))
 	must(s.CreateSnapshot(ctx, SnapshotRecord{ID: "snap-unused", UserID: "usr", Name: "unused"}))
 	must(s.DeleteSnapshot(ctx, "usr", "unused"))
+	must(s.StampNode(ctx, "member-a"))
+	must(s.RegisterSnapshotCopy(ctx, "snap", 6<<20))
+	s.SetProposer("member-b")
+	copyAttempt, err := s.BeginSnapshotCopy(boundary, "snap", "member-a")
+	must(err)
+	must(s.FinishSnapshotCopy(later, "snap", copyAttempt, 4<<20, false))
+	s.SetProposer("member-a")
+	must(s.CreateSnapshotWithCopy(ctx, SnapshotRecord{ID: "snap-deleting", UserID: "usr", Name: "deleting"}, 1<<20))
+	must(s.TombstoneSnapshot(boundary, "snap-deleting", false))
+	must(s.FinishSnapshotCopyDeletion(later, "snap-deleting"))
 
 	expired := cutoff.Add(-time.Nanosecond).In(time.FixedZone("EET", 2*3600))
 	must(s.CreateTask(WithTime(ctx, expired), TaskRecord{ID: "old", UserID: "usr", Type: "pull", Status: "running", CreatedAt: expired}))
@@ -226,17 +240,26 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	}))
 	must(s.UpdatePersistentVolumeStatus(ctx, "usr", "data", "ready"))
 	must(s.UpdatePersistentVolumeSize(ctx, "usr", "data", 128))
+	must(s.UpdatePersistentVolumeSizeByID(later, "usr", "data", "volume", 256))
 	must(s.AttachPersistentVolume(ctx, "usr", "data", "sb1", "/data", true))
 	must(s.AttachPersistentVolume(ctx, "usr", "data", "sb2", "/data", true))
 	must(s.DetachPersistentVolume(later, "usr", "data", "sb2"))
 	must(s.AttachPersistentVolume(ctx, "usr", "data", "boot", "/data", true))
 	must(s.DetachAllPersistentVolumesForSandbox(ctx, "boot"))
+	must(s.SetMemberCordoned(ctx, "member-a", false))
+	must(s.ReserveSandbox(boundary, Reservation{ID: "leased", UserID: "usr", Name: "leased", Node: "member-a",
+		MaxSandboxes: 8, Lease: time.Minute, SiblingNetwork: true}))
+	must(s.AttachPlacedVolume(boundary, "usr", "data", "leased", "/leased", true))
+	must(s.SetMemberDown(later, "member-a", true))
+	must(s.ExpireReservations(later))
 	must(s.CreatePersistentVolume(ctx, PersistentVolume{ID: "unused-pv", UserID: "usr", Name: "unused", Node: "member-a", Status: "ready"}))
 	must(s.AttachPersistentVolume(ctx, "usr", "unused", "missing", "/unused", false))
 	if n, err := s.DetachOrphanedPersistentVolumes(ctx, "member-a"); err != nil || n != 1 {
 		t.Fatalf("orphan attachment cleanup: detached %d, err = %v; want 1", n, err)
 	}
 	must(s.DeletePersistentVolume(ctx, "usr", "unused"))
+	must(s.CreatePersistentVolume(ctx, PersistentVolume{ID: "routed-pv", UserID: "usr", Name: "routed", Node: "member-a", Status: "ready"}))
+	must(s.DeletePersistentVolumeByID(later, "usr", "routed", "routed-pv"))
 	must(s.CreateVolumeBackup(later, VolumeBackup{
 		ID: "backup", UserID: "usr", VolumeName: "data", S3Key: "data/backup", SizeBytes: 4096, ConsistencyMode: "frozen", CreatedAt: end.UTC(),
 	}))
@@ -244,7 +267,7 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	must(s.DeleteVolumeBackup(ctx, "usr", "backup-unused"))
 
 	must(s.CreateImage(ctx, ImageRecord{
-		ID: "img", UserID: "usr", Name: "base", FilePath: "/images/base.ext4", OCIConfigJSON: `{"Env":[]}`, CreatedAt: at,
+		ID: "img", UserID: "usr", Name: "base", Node: "member-a", FilePath: "/images/base.ext4", OCIConfigJSON: `{"Env":[]}`, CreatedAt: at,
 	}))
 	must(s.ShareImage(ctx, "img", "reader"))
 	must(s.ShareImage(ctx, "img", "temporary"))
@@ -280,6 +303,10 @@ func replayStoreMutations(t *testing.T, s *Store) {
 			t.Fatalf("%s: timestamp = %q, err = %v; want SQLite default shape at command time %v", query, timestamp, err, at)
 		}
 	}
+
+	must(s.CreatePublishRule(boundary, PublishRule{ID: "boot-route", SandboxID: "boot", UserID: "usr", Alias: "boot-route", Port: 8080}))
+	must(s.AttachPersistentVolume(boundary, "usr", "data", "boot", "/data", true))
+	must(s.TombstoneSandbox(later, "usr", "boot", "member-a"))
 }
 
 func TestAppliedIndexSkipsReplays(t *testing.T) {

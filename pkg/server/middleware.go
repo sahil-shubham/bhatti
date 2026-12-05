@@ -31,7 +31,8 @@ func chain(h http.Handler, mws ...middleware) http.Handler {
 }
 
 // apiHandler is what every API request passes through, outermost first:
-// request ID, panic recovery, auth, rate limit, request log, then the mux.
+// request ID, panic recovery, auth, owner routing, rate limit, request log,
+// then the mux.
 //
 // The order is the contract. Auth sits before the router's answers, so a client
 // without a key learns nothing about which routes exist: an unknown path or a
@@ -51,6 +52,7 @@ func (s *Server) apiHandler() http.Handler {
 		s.recoverPanics,
 		s.matchRoute,
 		s.authenticate,
+		s.routeToOwner,
 		s.rateLimit,
 		s.logRequests,
 	)
@@ -189,33 +191,50 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 // budget to raise, and tells the client when a retry can succeed.
 func (s *Server) rateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user := UserFromContext(r.Context())
-		if user == nil { // a public route has no caller to budget
-			next.ServeHTTP(w, r)
-			return
+		if s.forwarder != nil && (r.Pattern == "POST /sandboxes" || r.Pattern == "POST /snapshots/{name}/resume") {
+			placed, active, ok := s.withPlacement(w, r)
+			if !ok {
+				return
+			}
+			r = placed
+			if active {
+				// The request spends from the chosen member's bucket only.
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
-		ok, bucket, wait := s.limiter.Allow(user.ID, r)
-		if ok {
+		if s.allowRequest(w, r) {
 			next.ServeHTTP(w, r)
-			return
 		}
-		s.rateLimited.Add(1)
-		secs := retryAfterSeconds(wait)
-		lim := s.limiter.bucketLimits(bucket)
-		slog.Info("request",
-			"method", r.Method,
-			"path", path.Clean(r.URL.Path),
-			"status", http.StatusTooManyRequests,
-			"user", user.Name,
-			"user_id", user.ID,
-			"rate_limit_bucket", bucket,
-			"retry_after_s", secs,
-		)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		errRespCode(w, http.StatusTooManyRequests, codeRateLimited, fmt.Sprintf(
-			"rate limit exceeded: %s requests are limited to %g/min with a burst of %g (rate_limits.%s in the server config); retry in %ds",
-			bucket, lim.PerMinute, lim.Burst, bucket, secs))
 	})
+}
+
+func (s *Server) allowRequest(w http.ResponseWriter, r *http.Request) bool {
+	user := UserFromContext(r.Context())
+	if user == nil { // a public route has no caller to budget
+		return true
+	}
+	ok, bucket, wait := s.limiter.Allow(user.ID, r)
+	if ok {
+		return true
+	}
+	s.rateLimited.Add(1)
+	secs := retryAfterSeconds(wait)
+	lim := s.limiter.bucketLimits(bucket)
+	slog.Info("request",
+		"method", r.Method,
+		"path", path.Clean(r.URL.Path),
+		"status", http.StatusTooManyRequests,
+		"user", user.Name,
+		"user_id", user.ID,
+		"rate_limit_bucket", bucket,
+		"retry_after_s", secs,
+	)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	errRespCode(w, http.StatusTooManyRequests, codeRateLimited, fmt.Sprintf(
+		"rate limit exceeded: %s requests are limited to %g/min with a burst of %g (rate_limits.%s in the server config); retry in %ds",
+		bucket, lim.PerMinute, lim.Burst, bucket, secs))
+	return false
 }
 
 // logRequests writes the `request` line, feeds the request counters and the

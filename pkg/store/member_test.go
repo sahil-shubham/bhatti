@@ -27,12 +27,21 @@ func TestMemberEnrollmentAndRefresh(t *testing.T) {
 	if err := s.SetMemberCordoned(ctx, m.Name, true); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SetMemberCapacity(ctx, m.Name, 24, 128<<10, 20, 100<<10); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetMemberDown(ctx, m.Name, true); err != nil {
+		t.Fatal(err)
+	}
 	m.Address = "127.0.0.1:7444"
 	m.Version = "new-build"
 	m.CommandVersions = s.MaxCommandVersions()
 	m.SchemaVersion = s.SchemaVersion()
 	m.JoinedAt = joined.Add(time.Hour)
 	if err := s.UpsertMember(WithTime(ctx, m.JoinedAt), m); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetMemberDown(WithTime(ctx, m.JoinedAt), m.Name, true); err != nil {
 		t.Fatal(err)
 	}
 	members, err := s.ListMembers(ctx)
@@ -44,6 +53,16 @@ func TestMemberEnrollmentAndRefresh(t *testing.T) {
 		got.SchemaVersion != m.SchemaVersion || !maps.Equal(got.CommandVersions, m.CommandVersions) ||
 		!got.Cordoned || !got.JoinedAt.Equal(joined) {
 		t.Fatalf("refresh did not update capabilities/address and retain cordon/join time: %+v", got)
+	}
+	if got.Threads != 24 || got.MemoryMB != 128<<10 || got.VCPUBudget != 20 || got.MemoryBudgetMB != 100<<10 ||
+		!got.Down || !got.DownSince.Equal(joined) {
+		t.Fatalf("refresh changed capacity or down state: %+v", got)
+	}
+	if err := s.SetMemberDown(ctx, m.Name, false); err != nil {
+		t.Fatal(err)
+	}
+	if members, err := s.ListMembers(ctx); err != nil || len(members) != 1 || members[0].Down || !members[0].DownSince.IsZero() {
+		t.Fatalf("mark up left the member down: %+v, %v", members, err)
 	}
 	if err := s.RemoveMember(ctx, m.Name); err != nil {
 		t.Fatal(err)
@@ -162,7 +181,7 @@ func TestCommandGateRefusesLocalAndReplicatedProposals(t *testing.T) {
 func TestOpenClusteredDoesNotMigrateOldDB(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "state.db")
-	previous := len(migrations) - 1
+	const previous = 6 // Before the cluster membership migration.
 	old, err := open(ctx, path, migrations[:previous])
 	if err != nil {
 		t.Fatal(err)

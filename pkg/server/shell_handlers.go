@@ -92,7 +92,9 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Lookup + validate TOGETHER — same error for all failure modes.
-	sb, err := s.store.GetSandboxByID(r.Context(), sandboxID)
+	sb, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.Sandbox, error) {
+		return s.store.GetSandboxByID(ctx, sandboxID)
+	})
 	tokenHash := sha256Hex(auth.Token)
 	if err != nil || sb.Status == "destroyed" || sb.ShellTokenHash == "" ||
 		subtle.ConstantTimeCompare([]byte(tokenHash), []byte(sb.ShellTokenHash)) != 1 {
@@ -101,6 +103,10 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ---- authenticated ----
+	if f := s.forwarder; f != nil && sb.Node != "" && sb.Node != f.Self() {
+		conn.WriteJSON(map[string]string{"type": "error", "error": "sandbox unavailable"})
+		return
+	}
 
 	// 5. Enforce concurrent session limit (cap per sandbox).
 	if !s.shellSessions.Add(sandboxID) {

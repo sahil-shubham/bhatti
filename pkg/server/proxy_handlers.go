@@ -60,8 +60,12 @@ func (s *Server) handleAllPorts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var out []portInfo
+	self := ""
+	if s.forwarder != nil {
+		self = s.forwarder.Self()
+	}
 	for _, sb := range sandboxes {
-		if sb.Status != "running" {
+		if sb.Status != "running" || self != "" && sb.Node != "" && sb.Node != self {
 			continue
 		}
 		ports, err := s.engine.ListeningPorts(context.Background(), sb.EngineID)
@@ -237,8 +241,10 @@ func (s *Server) handleProxyHTTP(w http.ResponseWriter, r *http.Request, engineI
 			}
 			req.Header.Set("X-Forwarded-Proto", schemeOf(r))
 			req.Header.Set("X-Forwarded-Host", r.Host)
+			stripMemberHeaders(req.Header)
 		},
-		FlushInterval: -1, // flush immediately (streaming/SSE)
+		ModifyResponse: stripMemberResponse,
+		FlushInterval:  -1, // flush immediately (streaming/SSE)
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			errResp(w, 502, "bad gateway: "+err.Error())
 		},
@@ -248,10 +254,18 @@ func (s *Server) handleProxyHTTP(w http.ResponseWriter, r *http.Request, engineI
 
 // schemeOf returns "https" if the request came over TLS, else "http".
 func schemeOf(r *http.Request) string {
+	if scheme, ok := r.Context().Value(forwardSchemeKey).(string); ok {
+		return scheme
+	}
 	if r.TLS != nil {
 		return "https"
 	}
 	return "http"
+}
+
+func stripMemberResponse(resp *http.Response) error {
+	resp.Header.Del(headerMisdirected)
+	return nil
 }
 
 // --- WebSocket Proxy ---
@@ -359,12 +373,14 @@ func proxyWebSocket(w http.ResponseWriter, r *http.Request, eng engine.Engine, e
 	outReq.URL.RawQuery = r.URL.RawQuery
 	outReq.RequestURI = ""
 	outReq.Host = fmt.Sprintf("localhost:%d", port)
+	stripMemberHeaders(outReq.Header)
 	outReq.Write(tunnel)
 
 	resp, err := http.ReadResponse(bufio.NewReader(tunnel), outReq)
 	if err != nil {
 		return
 	}
+	_ = stripMemberResponse(resp)
 	resp.Write(clientBuf)
 	clientBuf.Flush()
 

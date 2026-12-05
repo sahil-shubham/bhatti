@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -33,16 +36,172 @@ func existingSandboxResponse(w http.ResponseWriter, sb *store.Sandbox) {
 	writeJSON(w, http.StatusOK, sb)
 }
 
-func (s *Server) reserveSandbox(w http.ResponseWriter, r *http.Request, sb *store.Sandbox, returnExisting bool) bool {
+const reservationLease = 15 * time.Minute
+
+type placementContextKey struct{}
+
+type placementRequest struct {
+	members                []store.Member
+	self, target, original string
+	body                   []byte
+}
+
+func placementFrom(ctx context.Context) *placementRequest {
+	p, _ := ctx.Value(placementContextKey{}).(*placementRequest)
+	return p
+}
+
+func (p *placementRequest) owner(node string) string {
+	if node == "" {
+		return p.original
+	}
+	return node
+}
+
+// withPlacement lets the normal limiter run in single-member mode and spend
+// the placed route's budget only on the member that actually handles it.
+func (s *Server) withPlacement(w http.ResponseWriter, r *http.Request) (*http.Request, bool, bool) {
+	self, target := s.forwarder.Self(), r.Header.Get(headerPlace)
+	if (target != "" || r.Header.Get(headerForwardedBy) != "") && target != self {
+		writeMisdirected(w, r)
+		return r, false, false
+	}
+	members, err := s.store.ListMembers(r.Context())
+	if err != nil {
+		errRespInternal(w, r, "read placement members failed", err)
+		return r, false, false
+	}
+	serving := 0
+	for _, m := range members {
+		if m.Role == "member" {
+			serving++
+		}
+	}
+	if serving < 2 && target == "" {
+		return r, false, true
+	}
+	p := &placementRequest{members: members, self: self, target: target, original: store.OriginalMember(members)}
+	return r.WithContext(context.WithValue(r.Context(), placementContextKey{}, p)), true, true
+}
+
+func readPlacementJSON(r *http.Request, v any) error {
+	p := placementFrom(r.Context())
+	if p == nil || p.target != "" {
+		return readJSON(r, v)
+	}
+	// Replays must preserve the caller's JSON, not a handler's mutated spec.
+	defer r.Body.Close()
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	p.body = body
+	return json.NewDecoder(bytes.NewReader(body)).Decode(v)
+}
+
+func (s *Server) placeSandbox(w http.ResponseWriter, r *http.Request, sb *store.Sandbox, c store.PlacementConstraints,
+	returnExisting bool, checkLocal func() bool,
+) bool {
 	res := store.Reservation{
-		ID: sb.ID, UserID: sb.CreatedBy, Name: sb.Name, Node: s.nodeName, EngineID: sb.EngineID,
+		ID: sb.ID, UserID: sb.CreatedBy, Name: sb.Name, Node: sb.Node, EngineID: sb.EngineID,
 		CPUs: sb.CPUs, MemoryMB: sb.MemoryMB, MaxSandboxes: UserFromContext(r.Context()).MaxSandboxes,
 		MaxVCPUs: s.admission.VCPUs, MaxMemoryMB: s.admission.MemoryMB,
 	}
-	err := s.reserveOrWait(r.Context(), res)
-	if err == nil {
-		return true
+	p := placementFrom(r.Context())
+	if p == nil {
+		err := s.reserveOrWait(r.Context(), res)
+		if err != nil {
+			s.writeReservationError(w, r, sb, returnExisting, err)
+		}
+		return err == nil
 	}
+
+	ctx := r.Context()
+	res.Node, sb.Node = p.self, p.self
+	res.Lease = reservationLease
+	c.CPUs, c.MemoryMB = sb.CPUs, sb.MemoryMB
+	var policy struct {
+		Siblings string `json:"siblings"`
+	}
+	if json.Unmarshal(sb.NetPolicy, &policy) == nil && policy.Siblings == "allow" {
+		res.SiblingNetwork = true
+		nodes, err := s.store.SiblingSandboxNodes(ctx, sb.CreatedBy)
+		if err != nil {
+			errRespInternal(w, r, "read sibling placement failed", err)
+			return false
+		}
+		for i, node := range nodes {
+			nodes[i] = p.owner(node)
+		}
+		c.SiblingNodes = nodes
+	}
+
+	for retried := false; ; retried = true {
+		nodes, err := s.placementCandidates(ctx, p, c)
+		if errors.Is(err, store.ErrVolumesOnDifferentNodes) {
+			errRespCode(w, http.StatusConflict, "volumes_on_different_nodes", err.Error())
+			return false
+		}
+		if err != nil {
+			errRespInternal(w, r, "place sandbox failed", err)
+			return false
+		}
+		for _, node := range nodes {
+			if node != p.self {
+				if s.forwardPlacement(w, r, p.body, node) {
+					return false
+				}
+				continue
+			}
+			if !s.allowRequest(w, r) || (checkLocal != nil && !checkLocal()) {
+				return false
+			}
+			err = s.reserveOrWait(ctx, res)
+			if err == nil {
+				return true
+			}
+			var capacity *store.SandboxCapacityUnavailable
+			if !errors.As(err, &capacity) {
+				s.writeReservationError(w, r, sb, returnExisting, err)
+				return false
+			}
+		}
+
+		// Full nodes must not mask a quota refusal or a retry of the same
+		// name. If an in-flight winner failed, it may also have freed room.
+		waited, err := s.waitForReservation(ctx, func(ctx context.Context) error {
+			return s.store.CheckSandboxReservation(ctx, res)
+		})
+		if err != nil {
+			s.writeReservationError(w, r, sb, returnExisting, err)
+			return false
+		}
+		if !waited || retried || len(nodes) != 0 {
+			writeCapacityUnavailable(w)
+			return false
+		}
+	}
+}
+
+func (s *Server) placementCandidates(ctx context.Context, p *placementRequest, c store.PlacementConstraints) ([]string, error) {
+	if p.target != "" {
+		// This is the last hop. Apply reads authoritative load for this
+		// member, and this replica checks only its placement eligibility.
+		for i, m := range p.members {
+			if m.Name == p.self {
+				return store.Place(p.members[i:i+1], nil, c)
+			}
+		}
+		return store.Place(nil, nil, c)
+	}
+	load, err := s.store.NodeLoad(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return store.Place(p.members, load, c)
+}
+
+func (s *Server) writeReservationError(w http.ResponseWriter, r *http.Request, sb *store.Sandbox, returnExisting bool, err error) {
 	var quota *store.SandboxQuotaExceeded
 	var capacity *store.SandboxCapacityUnavailable
 	var conflict *store.SandboxNameConflict
@@ -50,10 +209,11 @@ func (s *Server) reserveSandbox(w http.ResponseWriter, r *http.Request, sb *stor
 	case errors.As(err, &quota):
 		errRespCode(w, http.StatusTooManyRequests, codeQuotaExceeded, quota.Error())
 	case errors.As(err, &capacity):
-		w.Header().Set("Retry-After", "1")
-		errRespCode(w, http.StatusServiceUnavailable, codeCapacityUnavailable, capacity.Error())
+		writeCapacityUnavailable(w)
 	case returnExisting && errors.As(err, &conflict):
-		existing, lookupErr := s.store.GetActiveSandboxByName(r.Context(), sb.CreatedBy, sb.Name)
+		existing, lookupErr := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.Sandbox, error) {
+			return s.store.GetActiveSandboxByName(ctx, sb.CreatedBy, sb.Name)
+		})
 		if lookupErr == nil {
 			existingSandboxResponse(w, existing)
 		} else {
@@ -64,14 +224,99 @@ func (s *Server) reserveSandbox(w http.ResponseWriter, r *http.Request, sb *stor
 		// fail its insert and reply with the standard internal-error body.
 		errRespInternal(w, r, "store sandbox failed", err)
 	}
-	return false
+}
+
+func writeCapacityUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	errRespCode(w, http.StatusServiceUnavailable, codeCapacityUnavailable, (&store.SandboxCapacityUnavailable{}).Error())
+}
+
+// Only the reservation's explicit refusal, or a proven pre-delivery failure,
+// makes it safe to send the POST to another member.
+func (s *Server) forwardPlacement(w http.ResponseWriter, r *http.Request, body []byte, node string) bool {
+	out := r.Clone(r.Context())
+	out.Header.Set(headerPlace, node)
+	out.Body = io.NopCloser(bytes.NewReader(body))
+	out.GetBody = nil
+	out.ContentLength = int64(len(body))
+	reply := placementReply{dst: w, headers: make(http.Header)}
+	if err := s.forwarder.ForwardTo(&reply, out, node); err != nil {
+		return false
+	}
+	if reply.status == http.StatusServiceUnavailable {
+		var e struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(reply.body.Bytes(), &e) == nil && e.Code == codeCapacityUnavailable {
+			return false
+		}
+		reply.sendHeader(reply.status)
+		_, _ = w.Write(reply.body.Bytes())
+	}
+	return true
+}
+
+// These routes return JSON, but the proxy can still flush an unknown-length
+// response. Keep a 503 private until we know whether it allows another try.
+type placementReply struct {
+	dst     http.ResponseWriter
+	headers http.Header
+	status  int
+	body    bytes.Buffer
+}
+
+func (w *placementReply) Header() http.Header { return w.headers }
+
+func (w *placementReply) sendHeader(status int) {
+	for k, v := range w.headers {
+		w.dst.Header()[k] = v
+	}
+	w.dst.WriteHeader(status)
+}
+
+func (w *placementReply) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	if status >= 200 || status == http.StatusSwitchingProtocols {
+		w.status = status
+	}
+	if status != http.StatusServiceUnavailable {
+		w.sendHeader(status)
+	}
+}
+
+func (w *placementReply) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.status == http.StatusServiceUnavailable {
+		return w.body.Write(b)
+	}
+	return w.dst.Write(b)
+}
+
+func (w *placementReply) Flush() {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.status != http.StatusServiceUnavailable {
+		_ = http.NewResponseController(w.dst).Flush()
+	}
 }
 
 func (s *Server) reserveOrWait(ctx context.Context, res store.Reservation) error {
+	_, err := s.waitForReservation(ctx, func(ctx context.Context) error {
+		return s.store.ReserveSandbox(ctx, res)
+	})
+	return err
+}
+
+func (s *Server) waitForReservation(ctx context.Context, attempt func(context.Context) error) (waited bool, err error) {
 	var conflict *store.SandboxNameConflict
-	err := s.store.ReserveSandbox(ctx, res)
+	err = attempt(ctx)
 	if !errors.As(err, &conflict) || !conflict.Creating {
-		return err
+		return false, err
 	}
 
 	// A failed winner releases the name so the next request can try it.
@@ -83,19 +328,19 @@ func (s *Server) reserveOrWait(ctx context.Context, res store.Reservation) error
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return true, ctx.Err()
 		case <-ticker.C:
 		}
 		pending, err := s.store.SandboxReservationPending(ctx, conflict.ID)
 		if err != nil {
-			return err
+			return true, err
 		}
 		if pending {
 			continue
 		}
-		err = s.store.ReserveSandbox(ctx, res)
+		err = attempt(ctx)
 		if !errors.As(err, &conflict) || !conflict.Creating {
-			return err
+			return true, err
 		}
 	}
 }

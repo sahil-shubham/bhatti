@@ -114,6 +114,8 @@ type Server struct {
 	onWorkerExit     func(string) // optional shutdown test hook, under bgMu
 	clusterAdmin     LocalClusterAdmin
 	clusterBarrier   func(context.Context) error
+	forwarder        Forwarder
+	clusterHealth    func() bool
 	clusterReady     atomic.Bool
 	startTime        time.Time
 	lastActivity     sync.Map // engineID → time.Time — host-side activity cache
@@ -464,7 +466,10 @@ func (s *Server) ResumeSem() chan struct{} { return s.resumeSem }
 
 // SetPublicProxy sets the public proxy handler (called after server creation
 // when the handler is created in main.go with shared resumeSem).
-func (s *Server) SetPublicProxy(h *PublicProxyHandler) { s.publicProxy = h }
+func (s *Server) SetPublicProxy(h *PublicProxyHandler) {
+	h.server = s
+	s.publicProxy = h
+}
 
 // HostPolicy returns nil for hosts that should be issued TLS certificates.
 // Used by autocert.Manager during TLS handshake for uncached certs.
@@ -588,8 +593,9 @@ func (s *Server) RecoverSandboxes(ctx context.Context) {
 		slog.Warn("recover sandboxes: list", "error", err)
 		return
 	}
+	s.reapSandboxTombstones(ctx, sandboxes, s.clusterBarrier != nil)
 	for _, sb := range sandboxes {
-		if sb.Status == "destroyed" {
+		if sb.Status == "destroying" || sb.Status == "destroyed" {
 			continue
 		}
 		// Historical owners are known even when the engine cannot report a VM.
@@ -1058,6 +1064,11 @@ var MinCLIVersion = ""
 // ServeHTTP implements http.Handler: it routes by Host in domain mode, and
 // sends everything for the API through apiHandler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	stripMemberHeaders(r.Header)
+	s.serveHTTP(w, r)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Domain mode: route by Host header before anything API-shaped happens.
 	// Proxy zone subdomains are served unauthenticated, and what they answer is
 	// an app's response, not the API's: it gets no request ID or version

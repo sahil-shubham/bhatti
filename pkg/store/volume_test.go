@@ -54,6 +54,39 @@ func TestPersistentVolumeUserScoped(t *testing.T) {
 	}
 }
 
+func TestRoutedVolumeMutationsRejectSameNameReplacement(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	createTestUser(t, s, "usr_a", "alice")
+	old := createTestVolume(t, s, "usr_a", "disk", 1024)
+	if err := s.UpdatePersistentVolumeSizeByID(ctx, old.UserID, old.Name, old.ID, 2048); err != nil {
+		t.Fatal(err)
+	}
+	resized, err := s.GetPersistentVolume(ctx, old.UserID, old.Name)
+	if err != nil || resized.SizeMB != 2048 {
+		t.Fatalf("resize own volume: %+v, %v", resized, err)
+	}
+	if err := s.DeletePersistentVolumeByID(ctx, old.UserID, old.Name, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	replacement := old
+	replacement.ID += "-replacement"
+	replacement.Node = "other-member"
+	if err := s.CreatePersistentVolume(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeletePersistentVolumeByID(ctx, old.UserID, old.Name, old.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted a replacement: %v", err)
+	}
+	if err := s.UpdatePersistentVolumeSizeByID(ctx, old.UserID, old.Name, old.ID, 4096); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("resized a replacement: %v", err)
+	}
+	got, err := s.GetPersistentVolume(ctx, old.UserID, old.Name)
+	if err != nil || got.ID != replacement.ID || got.SizeMB != replacement.SizeMB {
+		t.Fatalf("same-name replacement changed: %+v, %v", got, err)
+	}
+}
+
 func TestPersistentVolumeAttachDetach(t *testing.T) {
 	s := testStore(t)
 	createTestUser(t, s, "usr_a", "alice")

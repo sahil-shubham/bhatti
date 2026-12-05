@@ -91,6 +91,7 @@ func (c *raftConn) Close() error {
 type peerContact struct {
 	addr raft.ServerAddress
 	at   time.Time
+	term uint64
 }
 
 type raftTransport struct {
@@ -105,9 +106,13 @@ func (t *raftTransport) AppendEntries(id raft.ServerID, addr raft.ServerAddress,
 	}
 	// Heartbeats always use this method even when log replication uses the
 	// pipeline, so they give us per-peer contact without another round trip.
-	t.mu.Lock()
-	t.contacts[id] = peerContact{addr: addr, at: time.Now()}
-	t.mu.Unlock()
+	if resp.Term == req.Term {
+		t.mu.Lock()
+		if t.contacts[id].term <= req.Term {
+			t.contacts[id] = peerContact{addr: addr, at: time.Now(), term: req.Term}
+		}
+		t.mu.Unlock()
+	}
 	return nil
 }
 
@@ -116,6 +121,16 @@ func (t *raftTransport) lastContact(server raft.Server) time.Time {
 	defer t.mu.Unlock()
 	contact := t.contacts[server.ID]
 	if contact.addr != server.Address {
+		return time.Time{}
+	}
+	return contact.at
+}
+
+func (t *raftTransport) contactInTerm(server raft.Server, term uint64) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	contact := t.contacts[server.ID]
+	if contact.addr != server.Address || contact.term != term {
 		return time.Time{}
 	}
 	return contact.at

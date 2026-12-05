@@ -44,6 +44,7 @@ func open(pattern string, h http.HandlerFunc) route { return route{pattern, h, t
 func (s *Server) routeTable() []route {
 	return []route{
 		open("/health", s.handleHealth),
+		open("/live", s.handleLive),
 		open("/_local/{resource}", s.handleLocalAdmin),
 
 		// The web shell is reached from a browser, which can't set an
@@ -164,6 +165,14 @@ func handleNotFound(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.clusterHealth != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		if (s.clusterBarrier != nil && !s.clusterReady.Load()) || !s.clusterHealth() {
+			w.Header().Set("Retry-After", "1")
+			errRespCode(w, http.StatusServiceUnavailable, codeClusterUnavailable, "cluster replica is not ready")
+			return
+		}
+	}
 	h := map[string]any{
 		"status": "ok",
 		"uptime": time.Since(s.startTime).Round(time.Second).String(),
@@ -172,6 +181,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		h["cgroups"] = cr.CgroupStatus()
 	}
 	writeJSON(w, 200, h)
+}
+
+func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func genID() string {
@@ -212,7 +225,7 @@ func isValidMountPath(mount string) bool {
 // error if not found.
 func (s *Server) getUserSandbox(w http.ResponseWriter, r *http.Request, id string) *store.Sandbox {
 	user := UserFromContext(r.Context())
-	sb, err := s.store.GetSandbox(r.Context(), user.ID, id)
+	sb, err := s.lookupSandbox(r, user.ID, id)
 	if err != nil {
 		// The CLI passes names through without client-side resolution, so this
 		// message is what a user sees for a typo'd name — name it clearly.

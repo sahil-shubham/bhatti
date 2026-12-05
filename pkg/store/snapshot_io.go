@@ -73,7 +73,13 @@ func (s *Store) RestoreSnapshot(ctx context.Context, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.installSnapshot(ctx, staged, filepath.Join(dir, "previous.db"))
+	if err := s.installSnapshot(ctx, staged, filepath.Join(dir, "previous.db")); err != nil {
+		return err
+	}
+	if fn := s.publicRoutesChanged.Load(); fn != nil {
+		(*fn)(PublicRouteChange{})
+	}
+	return nil
 }
 
 func validateSnapshot(ctx context.Context, path string) error {

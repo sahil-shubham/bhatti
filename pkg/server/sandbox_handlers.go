@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -95,6 +96,27 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 		list = []store.Sandbox{}
 	}
 
+	self := ""
+	var down map[string]bool
+	if s.forwarder != nil {
+		self = s.forwarder.Self()
+		if slices.ContainsFunc(list, func(sb store.Sandbox) bool { return sb.Node != "" && sb.Node != self }) {
+			members, err := s.store.ListMembers(r.Context())
+			if err != nil {
+				errRespInternal(w, r, "list sandbox members failed", err)
+				return
+			}
+			for _, m := range members {
+				if m.Down {
+					if down == nil {
+						down = make(map[string]bool)
+					}
+					down[m.Name] = true
+				}
+			}
+		}
+	}
+
 	// Enrich with thermal state + published URLs
 	type enrichedSandbox struct {
 		store.Sandbox
@@ -116,8 +138,11 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 
 	enriched := make([]enrichedSandbox, len(list))
 	for i, sb := range list {
+		if down[sb.Node] {
+			sb.Status = "unknown"
+		}
 		enriched[i] = enrichedSandbox{Sandbox: sb}
-		if hasThermal && sb.Status == "running" {
+		if hasThermal && sb.Status == "running" && (self == "" || sb.Node == "" || sb.Node == self) {
 			enriched[i].Thermal = te.ThermalState(sb.EngineID)
 		}
 		if urls, ok := urlsByID[sb.ID]; ok {
@@ -130,6 +155,7 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 // handleSandboxCreate serves POST /sandboxes.
 func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
+	p := placementFrom(r.Context())
 
 	handlerStart := time.Now()
 	handlerPhase := func(name string) {
@@ -138,7 +164,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req createSandboxReq
-	if err := readJSON(r, &req); err != nil {
+	if err := readPlacementJSON(r, &req); err != nil {
 		errResp(w, 400, "invalid json: "+err.Error())
 		return
 	}
@@ -152,8 +178,14 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		errResp(w, http.StatusBadRequest, "a fork inherits the source's net_policy; explicit network overrides are not supported")
 		return
 	}
-	if status, message := s.authorizeMounts(req.Mounts); status != 0 {
-		errResp(w, status, message)
+	checkMounts := func() bool {
+		if status, message := s.authorizeMounts(req.Mounts); status != 0 {
+			errResp(w, status, message)
+			return false
+		}
+		return true
+	}
+	if p == nil && !checkMounts() {
 		return
 	}
 
@@ -227,7 +259,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		grantHostsBySecret[g.Secret] = hosts
 	}
-	if len(req.SecretGrants) > 0 {
+	if p == nil && len(req.SecretGrants) > 0 {
 		if _, ok := s.engine.(engine.GuestAgentCapabilities); !ok {
 			errResp(w, 501, "engine does not support guest-agent capability checks for secret grants")
 			return
@@ -237,6 +269,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	var spec engine.SandboxSpec
 	var templateID string
 	var volumes []engine.VolumeMount
+	var autoVolumes []string
 
 	if req.TemplateID != "" {
 		// --- Template-based creation (existing behavior) ---
@@ -261,7 +294,11 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 					volName = "bhatti-" + name + "-workspace"
 				}
 				if m.AutoCreate {
-					s.store.CreateVolume(r.Context(), volName) // idempotent
+					if p == nil {
+						s.store.CreateVolume(r.Context(), volName) // idempotent
+					} else {
+						autoVolumes = append(autoVolumes, volName)
+					}
 				}
 				volumes = append(volumes, engine.VolumeMount{
 					Name: volName, Target: m.Target, ReadOnly: m.ReadOnly,
@@ -446,14 +483,20 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	var src *store.Sandbox // fork source
 	var forker engine.ForkEngine
 	if req.From != "" {
-		var ok bool
-		if forker, ok = s.engine.(engine.ForkEngine); !ok {
-			errResp(w, 501, "engine does not support fork (--from)")
-			return
+		if p == nil {
+			var ok bool
+			if forker, ok = s.engine.(engine.ForkEngine); !ok {
+				errResp(w, 501, "engine does not support fork (--from)")
+				return
+			}
 		}
 		var serr error
-		if src, serr = s.store.GetSandbox(r.Context(), user.ID, req.From); serr != nil {
-			errResp(w, 404, fmt.Sprintf("source sandbox %q not found", req.From))
+		if src, serr = lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.Sandbox, error) {
+			return s.store.GetSandbox(ctx, user.ID, req.From)
+		}); serr != nil {
+			if !writeClusterError(w, serr) {
+				errResp(w, 404, fmt.Sprintf("source sandbox %q not found", req.From))
+			}
 			return
 		}
 		// The record matches the forked VM: the source's image, vCPUs and
@@ -472,14 +515,57 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	spec.SubnetIndex = user.SubnetIndex
 	spec.NetPolicy = req.NetPolicy // resolved above: never nil
 
-	// v0.3: Resolve image name to file path
-	if req.Image != "" {
-		img, err := s.store.GetImage(r.Context(), user.ID, req.Image)
+	var constraints store.PlacementConstraints
+	imageName := req.Image
+	if p != nil && src == nil {
+		imageName = spec.Image // a template can also name a required image
+	}
+	if imageName != "" {
+		img, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.ImageRecord, error) {
+			return s.store.GetImage(ctx, user.ID, imageName)
+		})
 		if err != nil {
-			errResp(w, 404, fmt.Sprintf("image %q not found", req.Image))
+			if !writeClusterError(w, err) {
+				errResp(w, 404, fmt.Sprintf("image %q not found", imageName))
+			}
 			return
 		}
 		spec.BaseImage = img.FilePath
+		if p != nil {
+			if img.Source != "built-in" {
+				constraints.ImageNodes = []string{p.owner(img.Node)}
+			} else if img.FilePath != "" {
+				spec.BaseImage = filepath.Join(s.dataDir, "images", filepath.Base(img.FilePath))
+			}
+		}
+	}
+	if p != nil {
+		if src != nil {
+			constraints.SourceNode = p.owner(src.Node)
+		}
+		if len(volumes) != 0 {
+			// Legacy template volumes have no ownership column; like other
+			// unstamped assets, they belong to the original member.
+			constraints.VolumeNodes = append(constraints.VolumeNodes, p.original)
+		}
+		for _, vol := range spec.PersistentVolumes {
+			if !checkPersistentMount(w, vol) {
+				return
+			}
+			node, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (string, error) {
+				return s.store.PersistentVolumeNode(ctx, user.ID, vol.Name)
+			})
+			switch {
+			case err == nil:
+				constraints.VolumeNodes = append(constraints.VolumeNodes, p.owner(node))
+			case !errors.Is(err, store.ErrNotFound):
+				errRespInternal(w, r, "resolve volume placement failed", err)
+				return
+			case !vol.AutoCreate || vol.SizeMB <= 0:
+				errResp(w, http.StatusNotFound, fmt.Sprintf("volume %q not found", vol.Name))
+				return
+			}
+		}
 	}
 
 	handlerPhase("spec_built")
@@ -499,7 +585,26 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	} else if b, err := json.Marshal(req.NetPolicy); err == nil {
 		sb.NetPolicy = b
 	}
-	if !s.reserveSandbox(w, r, &sb, true) {
+	checkLocal := func() bool {
+		if !checkMounts() {
+			return false
+		}
+		if src != nil {
+			var ok bool
+			if forker, ok = s.engine.(engine.ForkEngine); !ok {
+				errResp(w, 501, "engine does not support fork (--from)")
+				return false
+			}
+		}
+		if len(req.SecretGrants) != 0 {
+			if _, ok := s.engine.(engine.GuestAgentCapabilities); !ok {
+				errResp(w, 501, "engine does not support guest-agent capability checks for secret grants")
+				return false
+			}
+		}
+		return true
+	}
+	if !s.placeSandbox(w, r, &sb, constraints, true, checkLocal) {
 		return
 	}
 	var info engine.SandboxInfo
@@ -509,18 +614,19 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 			s.releaseSandbox(r.Context(), sbID, info.EngineID)
 		}
 	}()
+	for _, name := range autoVolumes {
+		if err := s.store.CreateVolume(r.Context(), name); err != nil {
+			errRespInternal(w, r, "create template volume failed", err)
+			return
+		}
+	}
 
 	// Attachments can now be recorded against a real row even while the
 	// engine is booting. ReleaseSandbox cleans them up if boot fails.
 	var resolvedVolumes []engine.ResolvedVolume
 	if len(spec.PersistentVolumes) > 0 {
 		for _, vol := range spec.PersistentVolumes {
-			if !isValidName(vol.Name) {
-				errResp(w, 400, fmt.Sprintf("invalid volume name %q", vol.Name))
-				return
-			}
-			if !isValidMountPath(vol.Mount) {
-				errResp(w, 400, fmt.Sprintf("invalid mount path %q: must be absolute, no '..' components, not a system path", vol.Mount))
+			if p == nil && !checkPersistentMount(w, vol) {
 				return
 			}
 
@@ -532,7 +638,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 				volPath := filepath.Join(volDir, vol.Name+".ext4")
 
 				storeVol := store.PersistentVolume{
-					ID: genID(), UserID: user.ID, Node: s.nodeName,
+					ID: genID(), UserID: user.ID, Node: sb.Node,
 					Name: vol.Name, SizeMB: vol.SizeMB, FilePath: volPath,
 					Status: "creating", CreatedAt: time.Now(),
 				}
@@ -567,6 +673,10 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 				errResp(w, 404, fmt.Sprintf("volume %q not found", vol.Name))
 				return
 			}
+			if p != nil && p.owner(existing.Node) != sb.Node {
+				errResp(w, http.StatusConflict, fmt.Sprintf("volume %q is on a different node", vol.Name))
+				return
+			}
 
 			// The attachment gate must cover both the fresh attachment read
 			// and any journal repair. A backup clone and new RW attachment
@@ -575,6 +685,9 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 				unlock := s.lockVolumeAttachments(user.ID, vol.Name)
 				var checkErr error
 				existing, checkErr = s.store.GetPersistentVolume(r.Context(), user.ID, vol.Name)
+				if checkErr == nil && p != nil && p.owner(existing.Node) != sb.Node {
+					checkErr = fmt.Errorf("volume %q is on a different node", vol.Name)
+				}
 				if checkErr == nil && existing.FilePath != "" {
 					switch {
 					case len(existing.Attachments) == 0:
@@ -699,12 +812,24 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, createdSandbox{Sandbox: sb, SecretGrants: s.announceGrants(grants, sb.Name, inheritedFrom)})
 }
 
+func checkPersistentMount(w http.ResponseWriter, vol engine.PersistentVolume) bool {
+	if !isValidName(vol.Name) {
+		errResp(w, 400, fmt.Sprintf("invalid volume name %q", vol.Name))
+		return false
+	}
+	if !isValidMountPath(vol.Mount) {
+		errResp(w, 400, fmt.Sprintf("invalid mount path %q: must be absolute, no '..' components, not a system path", vol.Mount))
+		return false
+	}
+	return true
+}
+
 // handleSandboxGet serves GET /sandboxes/{id}.
 func (s *Server) handleSandboxGet(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	id := r.PathValue("id")
 
-	sb, err := s.store.GetSandbox(r.Context(), user.ID, id)
+	sb, err := s.lookupSandbox(r, user.ID, id)
 	if err != nil {
 		errResp(w, 404, "not found")
 		return
@@ -723,12 +848,17 @@ func (s *Server) handleSandboxGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, sb)
 }
 
+func (s *Server) writeUnknownSandbox(w http.ResponseWriter, sb *store.Sandbox) {
+	sb.Status = "unknown"
+	writeJSON(w, http.StatusOK, sb)
+}
+
 // handleSandboxDelete serves DELETE /sandboxes/{id}.
 func (s *Server) handleSandboxDelete(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	id := r.PathValue("id")
 
-	sb, err := s.store.GetSandbox(r.Context(), user.ID, id)
+	sb, err := s.lookupSandbox(r, user.ID, id)
 	if err != nil {
 		errResp(w, 404, "not found")
 		return
@@ -747,14 +877,32 @@ func (s *Server) handleSandboxDelete(w http.ResponseWriter, r *http.Request) {
 	} else if n > 0 {
 		slog.Info("cleaned up publish rules", "sandbox", sb.ID, "count", n)
 	}
-	if s.publicProxy != nil {
-		s.publicProxy.routeCache.InvalidateSandbox(sb.ID)
-	}
 	if err := s.store.DeleteSandbox(detached(r.Context()), user.ID, sb.ID); err != nil {
-		errRespInternal(w, r, "delete sandbox failed", err)
+		if !writeClusterError(w, err) {
+			errRespInternal(w, r, "delete sandbox failed", err)
+		}
 		return
 	}
 	s.discardSubstitution(r.Context(), sb.ID)
+	s.writeSandboxDestroyed(w, r, sb)
+}
+
+// Routing calls this only when no owner handler could have run this request.
+func (s *Server) tombstoneSandbox(w http.ResponseWriter, r *http.Request, sb *store.Sandbox) {
+	if err := s.store.TombstoneSandbox(detached(r.Context()), sb.CreatedBy, sb.ID, sb.Node); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			errResp(w, http.StatusNotFound, "not found")
+		} else if !writeClusterError(w, err) {
+			errRespInternal(w, r, "delete sandbox failed", err)
+		}
+		return
+	}
+	slog.Info("sandbox.destroy_tombstoned", "sandbox_id", sb.ID, "node", sb.Node)
+	s.writeSandboxDestroyed(w, r, sb)
+}
+
+func (s *Server) writeSandboxDestroyed(w http.ResponseWriter, r *http.Request, sb *store.Sandbox) {
+	user := UserFromContext(r.Context())
 	slog.Info("sandbox.destroyed", "sandbox_id", sb.ID, "name", sb.Name, "user", user.Name)
 	s.RecordEvent(store.Event{
 		Type: "sandbox.destroyed", UserID: user.ID, SandboxID: sb.ID,
@@ -771,7 +919,7 @@ func (s *Server) handleSandboxPatch(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	id := r.PathValue("id")
 
-	sb, err := s.store.GetSandbox(r.Context(), user.ID, id)
+	sb, err := s.lookupSandbox(r, user.ID, id)
 	if err != nil {
 		errResp(w, 404, "not found")
 		return

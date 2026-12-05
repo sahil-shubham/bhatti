@@ -14,6 +14,7 @@ type ImageRecord struct {
 	Name          string    `json:"name"`
 	Source        string    `json:"source"`
 	FilePath      string    `json:"-"`
+	Node          string    `json:"-"`
 	SizeMB        int       `json:"size_mb"`
 	OCIDigest     string    `json:"oci_digest,omitempty"`
 	OCIConfigJSON string    `json:"-"`
@@ -21,11 +22,21 @@ type ImageRecord struct {
 }
 
 func (s *Store) CreateImage(ctx context.Context, img ImageRecord) error {
-	return s.propose(ctx, cmdCreateImage, commandV1, createImageArgs{
+	a := createImageArgs{
 		ID: img.ID, UserID: img.UserID, Name: img.Name, Source: img.Source, FilePath: img.FilePath,
 		SizeMB: img.SizeMB, OCIDigest: img.OCIDigest, OCIConfigJSON: img.OCIConfigJSON,
 		CreatedAt: commandSQLiteTime(img.CreatedAt),
-	}, nil)
+	}
+	if img.Node != "" {
+		db, _, err := s.PendingMigrations(ctx)
+		if err != nil {
+			return err
+		}
+		if db >= placementSchemaVersion {
+			return s.propose(ctx, cmdCreateImage, commandV2, createOwnedImageArgs{createImageArgs: a, Node: img.Node}, nil)
+		}
+	}
+	return s.propose(ctx, cmdCreateImage, commandV1, a, nil)
 }
 
 type createImageArgs struct {
@@ -43,6 +54,31 @@ func applyCreateImage(ctx context.Context, tx *sql.Tx, _ CommandHeader, img crea
 	return classify(err)
 }
 
+type createOwnedImageArgs struct {
+	createImageArgs
+	Node string
+}
+
+func applyCreateOwnedImage(ctx context.Context, tx *sql.Tx, _ CommandHeader, img createOwnedImageArgs) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO images
+		(id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at, node)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		img.ID, img.UserID, img.Name, img.Source, img.FilePath,
+		img.SizeMB, img.OCIDigest, img.OCIConfigJSON, img.CreatedAt, img.Node)
+	return classify(err)
+}
+
+func (s *Store) imageNodeColumn(ctx context.Context, prefix string) (string, error) {
+	db, err := schemaVersion(ctx, s.db, len(migrations))
+	if err != nil {
+		return "", err
+	}
+	if db < placementSchemaVersion {
+		return "''", nil
+	}
+	return prefix + "node", nil
+}
+
 // GetImage retrieves an image by user and name: the user's own, else one
 // shared with them, else a global admin image (user_id=”). A query that fails
 // ends the search instead of reading as "not there", so it can't fall through
@@ -51,20 +87,28 @@ func (s *Store) GetImage(ctx context.Context, userID, name string) (*ImageRecord
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	var img ImageRecord
-	const cols = `id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at`
+	node, err := s.imageNodeColumn(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	const cols = `id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at, `
+	sharedNode := node
+	if node == "node" {
+		sharedNode = "i.node"
+	}
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		{`SELECT ` + cols + ` FROM images WHERE user_id = ? AND name = ?`, []any{userID, name}},
+		{`SELECT ` + cols + node + ` FROM images WHERE user_id = ? AND name = ?`, []any{userID, name}},
 		{`SELECT i.id, i.user_id, i.name, i.source, i.file_path,
-		i.size_mb, i.oci_digest, i.oci_config_json, i.created_at
+		i.size_mb, i.oci_digest, i.oci_config_json, i.created_at, ` + sharedNode + `
 		FROM images i JOIN image_shares s ON s.image_id = i.id
 		WHERE s.user_id = ? AND i.name = ?`, []any{userID, name}},
-		{`SELECT ` + cols + ` FROM images WHERE user_id = '' AND name = ?`, []any{name}},
+		{`SELECT ` + cols + node + ` FROM images WHERE user_id = '' AND name = ?`, []any{name}},
 	} {
 		err := s.db.QueryRowContext(ctx, q.sql, q.args...).Scan(&img.ID, &img.UserID, &img.Name, &img.Source, &img.FilePath,
-			&img.SizeMB, &img.OCIDigest, &img.OCIConfigJSON, &img.CreatedAt)
+			&img.SizeMB, &img.OCIDigest, &img.OCIConfigJSON, &img.CreatedAt, &img.Node)
 		if err == nil {
 			return &img, nil
 		}
@@ -79,8 +123,12 @@ func (s *Store) GetImage(ctx context.Context, userID, name string) (*ImageRecord
 func (s *Store) ListImages(ctx context.Context, userID string) ([]ImageRecord, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	node, err := s.imageNodeColumn(ctx, "")
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(
-		ctx, `SELECT id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at
+		ctx, `SELECT id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at, `+node+`
 		 FROM images
 		 WHERE user_id = ?
 		    OR user_id = ''
@@ -94,7 +142,7 @@ func (s *Store) ListImages(ctx context.Context, userID string) ([]ImageRecord, e
 	for rows.Next() {
 		var img ImageRecord
 		if err := rows.Scan(&img.ID, &img.UserID, &img.Name, &img.Source, &img.FilePath,
-			&img.SizeMB, &img.OCIDigest, &img.OCIConfigJSON, &img.CreatedAt); err != nil {
+			&img.SizeMB, &img.OCIDigest, &img.OCIConfigJSON, &img.CreatedAt, &img.Node); err != nil {
 			return nil, err
 		}
 		out = append(out, img)
@@ -181,11 +229,15 @@ func (s *Store) GetImageByName(ctx context.Context, name string) (*ImageRecord, 
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	var img ImageRecord
-	err := s.db.QueryRowContext(
-		ctx, `SELECT id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at
+	node, err := s.imageNodeColumn(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	err = s.db.QueryRowContext(
+		ctx, `SELECT id, user_id, name, source, file_path, size_mb, oci_digest, oci_config_json, created_at, `+node+`
 		 FROM images WHERE name = ? LIMIT 1`, name).Scan(
 		&img.ID, &img.UserID, &img.Name, &img.Source, &img.FilePath,
-		&img.SizeMB, &img.OCIDigest, &img.OCIConfigJSON, &img.CreatedAt)
+		&img.SizeMB, &img.OCIDigest, &img.OCIConfigJSON, &img.CreatedAt, &img.Node)
 	if err != nil {
 		return nil, noRows(err, "image %q not found", name)
 	}

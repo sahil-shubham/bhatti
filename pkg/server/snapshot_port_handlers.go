@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -31,17 +32,10 @@ func (s *Server) snapshotLimitError(ctx context.Context, userID string) string {
 	return ""
 }
 
-// newSnapshotRecord describes the snapshot directory dir. The resume handler
-// finds the directory as MemPath's parent; the other paths are the
-// Firecracker layout.
-func newSnapshotRecord(userID, name, sourceSandbox, dir string, manifestJSON []byte) store.SnapshotRecord {
-	var total int64
-	filepath.Walk(dir, func(_ string, fi os.FileInfo, _ error) error {
-		if fi != nil && !fi.IsDir() {
-			total += fi.Size()
-		}
-		return nil
-	})
+// newSnapshotRecord describes files owned by the member that took or imported
+// the snapshot. Its directory on another member is derived from the same ID.
+func newSnapshotRecord(userID, name, sourceSandbox, dir string, manifestJSON []byte) (store.SnapshotRecord, int64) {
+	total := snapshotDiskSize(dir)
 	return store.SnapshotRecord{
 		ID: genID(), UserID: userID, Name: name,
 		SourceSandbox: sourceSandbox,
@@ -52,7 +46,31 @@ func newSnapshotRecord(userID, name, sourceSandbox, dir string, manifestJSON []b
 		ManifestJSON:  string(manifestJSON),
 		SizeMB:        int(total / 1024 / 1024),
 		CreatedAt:     time.Now(),
+	}, total
+}
+
+func snapshotDiskSize(dir string) int64 {
+	var total int64
+	filepath.Walk(dir, func(_ string, fi os.FileInfo, _ error) error {
+		if fi != nil && !fi.IsDir() {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func (s *Server) recordLocalSnapshot(ctx context.Context, snap store.SnapshotRecord, size int64) error {
+	if s.clusterBarrier != nil {
+		available, err := s.store.SnapshotCopiesAvailable(ctx)
+		if err != nil {
+			return err
+		}
+		if available {
+			return s.store.CreateSnapshotWithCopy(ctx, snap, size)
+		}
 	}
+	return s.store.CreateSnapshot(ctx, snap)
 }
 
 // snapshotPortError reports an export or import failure: a damaged archive is
@@ -95,9 +113,14 @@ func (s *Server) handleSnapshotExport(w http.ResponseWriter, r *http.Request) {
 		}
 		includeBase = b
 	}
-	snap, err := s.store.GetSnapshot(r.Context(), user.ID, name)
+	snap, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SnapshotRecord, error) {
+		return s.store.GetSnapshot(ctx, user.ID, name)
+	})
 	if err != nil {
 		errResp(w, 404, err.Error())
+		return
+	}
+	if s.forwardSnapshotExport(w, r, snap) {
 		return
 	}
 	sp, ok := s.engine.(engine.SnapshotPorter)
@@ -109,7 +132,7 @@ func (s *Server) handleSnapshotExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/zstd")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name+".tar.zst"))
 	cw := &countingWriter{w: w}
-	err = sp.ExportSnapshot(r.Context(), cw, filepath.Dir(snap.MemPath), []byte(snap.ManifestJSON),
+	err = sp.ExportSnapshot(r.Context(), cw, s.localSnapshotDir(snap), []byte(snap.ManifestJSON),
 		engine.SnapshotExport{Name: name, IncludeBase: includeBase})
 	if err != nil {
 		if cw.n == 0 {
@@ -131,6 +154,55 @@ func (s *Server) handleSnapshotExport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) forwardSnapshotExport(w http.ResponseWriter, r *http.Request, snap *store.SnapshotRecord) bool {
+	if s.forwarder == nil {
+		return false
+	}
+	ctx := r.Context()
+	for retry := true; ; retry = false {
+		nodes, err := s.store.ReadyCopyNodes(ctx, snap.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				errResp(w, http.StatusNotFound, fmt.Sprintf("snapshot %q not found", snap.Name))
+			} else {
+				errRespInternal(w, r, "locate snapshot copy failed", err)
+			}
+			return true
+		}
+		if len(nodes) == 1 && nodes[0] == "" {
+			members, err := s.store.ListMembers(ctx)
+			if err != nil {
+				errRespInternal(w, r, "locate snapshot copy failed", err)
+				return true
+			}
+			nodes[0] = store.OriginalMember(members)
+		}
+		if slices.Contains(nodes, s.forwarder.Self()) {
+			return false
+		}
+		if r.Header.Get(headerForwardedBy) != "" {
+			writeMisdirected(w, r)
+			return true
+		}
+		retryOwner := false
+		for _, node := range nodes {
+			rw := newMemberResponseWriter(w, retry)
+			if err := s.forwarder.ForwardTo(rw, r, node); err != nil {
+				continue
+			}
+			if !rw.misdirected {
+				return true
+			}
+			retryOwner = catchUp(ctx, s.clusterBarrier)
+			break
+		}
+		if !retryOwner {
+			writeNodeUnavailable(w, snap.Node)
+			return true
+		}
+	}
+}
+
 // handleSnapshotImport registers a snapshot from an archive an export wrote,
 // under ?name= or the name it was exported with. POST /snapshots/import
 func (s *Server) handleSnapshotImport(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +219,9 @@ func (s *Server) handleSnapshotImport(w http.ResponseWriter, r *http.Request) {
 	}
 	// Checked before the upload when the name is known; again after it.
 	exists := func(name string) bool {
-		_, err := s.store.GetSnapshot(r.Context(), user.ID, name)
+		_, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SnapshotRecord, error) {
+			return s.store.GetSnapshot(ctx, user.ID, name)
+		})
 		return err == nil
 	}
 	if name != "" && exists(name) {
@@ -189,9 +263,12 @@ func (s *Server) handleSnapshotImport(w http.ResponseWriter, r *http.Request) {
 		errRespInternal(w, r, "import snapshot failed", err)
 		return
 	}
-	snap := newSnapshotRecord(user.ID, name, "", finalDir, imp.ManifestJSON)
-	if err := s.store.CreateSnapshot(detached(r.Context()), snap); err != nil {
-		os.RemoveAll(finalDir)
+	snap, size := newSnapshotRecord(user.ID, name, "", finalDir, imp.ManifestJSON)
+	if err := s.recordLocalSnapshot(detached(r.Context()), snap, size); err != nil {
+		// A lost proposal response may still leave a ready copy in the log.
+		if s.clusterBarrier == nil || errors.Is(err, store.ErrConflict) {
+			os.RemoveAll(finalDir)
+		}
 		if errors.Is(err, store.ErrConflict) {
 			errResp(w, 409, fmt.Sprintf("snapshot %q already exists", name))
 		} else {

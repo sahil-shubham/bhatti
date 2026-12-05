@@ -136,6 +136,11 @@ func WithClusterBarrier(barrier func(context.Context) error) ServerOption {
 	return func(s *Server) { s.clusterBarrier = barrier }
 }
 
+// WithClusterHealth supplies this member's current Raft readiness.
+func WithClusterHealth(healthy func() bool) ServerOption {
+	return func(s *Server) { s.clusterHealth = healthy }
+}
+
 // StartClusterRecovery runs once a leader has brought this replica up to its
 // commit index. It uses the server's shutdown context even if no leader ever
 // becomes reachable, while the API keeps serving reads and live guests.
@@ -150,6 +155,7 @@ func (s *Server) StartClusterRecovery(reconcile func(context.Context) error) {
 			if err == nil && s.ctx.Err() == nil {
 				if err := reconcile(s.ctx); err == nil {
 					s.clusterReady.Store(true)
+					s.startTombstoneReaper()
 					s.startTaskCleanup()
 					return
 				} else if s.ctx.Err() == nil {

@@ -43,6 +43,8 @@ type Sandbox struct {
 
 const sandboxCols = `id, name, template_id, engine_id, status, ip, engine_meta_json, created_by, created_at, stopped_at, keep_hot, COALESCE(shell_token_hash,''), COALESCE(cpus,1), COALESCE(memory_mb,1024), COALESCE(disk_size_mb,0), COALESCE(image,'minimal'), COALESCE(labels,'{}'), COALESCE(net_policy,''), has_init, node`
 
+const visibleSandbox = `status NOT IN ('creating', 'destroying')`
+
 func (s *Store) CreateSandbox(ctx context.Context, sb Sandbox) error {
 	return s.propose(ctx, cmdCreateSandbox, commandV1, createSandboxArgs{
 		sandboxBootArgs: newSandboxBootArgs(&sb),
@@ -119,13 +121,13 @@ func (s *Store) GetSandbox(ctx context.Context, userID, idOrName string) (*Sandb
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	// Try exact ID match first (deterministic, always unique)
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND created_by = ? AND status != 'creating'`, idOrName, userID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND created_by = ? AND `+visibleSandbox, idOrName, userID)
 	sb, err := scanSandbox(row)
 	if !errors.Is(err, ErrNotFound) {
 		return sb, err
 	}
 	// Fall back to name match
-	row = s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND status != 'creating'`, idOrName, userID)
+	row = s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND `+visibleSandbox, idOrName, userID)
 	return scanSandbox(row)
 }
 
@@ -134,7 +136,7 @@ func (s *Store) GetSandbox(ctx context.Context, userID, idOrName string) (*Sandb
 func (s *Store) GetActiveSandboxByName(ctx context.Context, userID, name string) (*Sandbox, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND status != 'destroyed' AND status != 'creating'`, name, userID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND status != 'destroyed' AND `+visibleSandbox, name, userID)
 	return scanSandbox(row)
 }
 
@@ -142,7 +144,7 @@ func (s *Store) GetActiveSandboxByName(ctx context.Context, userID, name string)
 func (s *Store) GetSandboxByID(ctx context.Context, id string) (*Sandbox, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND status != 'creating'`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND `+visibleSandbox, id)
 	return scanSandbox(row)
 }
 
@@ -150,7 +152,7 @@ func (s *Store) GetSandboxByID(ctx context.Context, id string) (*Sandbox, error)
 func (s *Store) GetSandboxByEngineID(ctx context.Context, engineID string) (*Sandbox, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE engine_id = ? AND status != 'creating'`, engineID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE engine_id = ? AND `+visibleSandbox, engineID)
 	return scanSandbox(row)
 }
 
@@ -158,19 +160,19 @@ func (s *Store) GetNodeSandboxByID(ctx context.Context, node, id string) (*Sandb
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	return scanSandbox(s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes
-		WHERE id = ? AND node IN ('', ?) AND status != 'creating'`, id, node))
+		WHERE id = ? AND node IN ('', ?) AND `+visibleSandbox, id, node))
 }
 
 func (s *Store) GetNodeSandboxByEngineID(ctx context.Context, node, engineID string) (*Sandbox, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	return scanSandbox(s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes
-		WHERE engine_id = ? AND node IN ('', ?) AND status != 'creating'`, engineID, node))
+		WHERE engine_id = ? AND node IN ('', ?) AND `+visibleSandbox, engineID, node))
 }
 
 // ListSandboxes returns sandboxes for a user.
 func (s *Store) ListSandboxes(ctx context.Context, userID string) ([]Sandbox, error) {
-	return s.listSandboxes(ctx, `WHERE created_by = ? AND status != 'creating'`, userID)
+	return s.listSandboxes(ctx, `WHERE created_by = ? AND `+visibleSandbox, userID)
 }
 
 func (s *Store) listSandboxes(ctx context.Context, where string, args ...any) ([]Sandbox, error) {
@@ -233,19 +235,25 @@ func labelsMatch(labels, filter map[string]string) bool {
 
 // ListAllSandboxes returns the committed rows across owners for admin reads.
 func (s *Store) ListAllSandboxes(ctx context.Context) ([]Sandbox, error) {
-	return s.listSandboxes(ctx, `WHERE status != 'creating'`)
+	return s.listSandboxes(ctx, `WHERE `+visibleSandbox)
 }
 
-// ListNodeSandboxes treats rows from before node names as belonging to self.
+// ListNodeSandboxes includes tombstones for startup reconciliation and treats
+// rows from before node names as belonging to self.
 func (s *Store) ListNodeSandboxes(ctx context.Context, node string) ([]Sandbox, error) {
 	return s.listSandboxes(ctx, `WHERE node IN ('', ?) AND status != 'creating'`, node)
+}
+
+// ListNodeSandboxTombstones returns pending destroys this owner must finish.
+func (s *Store) ListNodeSandboxTombstones(ctx context.Context, node string) ([]Sandbox, error) {
+	return s.listSandboxes(ctx, `WHERE node = ? AND status = 'destroying'`, node)
 }
 
 func (s *Store) ListNodeCreatingSandboxes(ctx context.Context, node string) ([]Sandbox, error) {
 	return s.listSandboxes(ctx, `WHERE node IN ('', ?) AND status = 'creating'`, node)
 }
 
-// CountUserSandboxes returns the number of non-destroyed sandboxes for a user.
+// CountUserSandboxes counts both reservations and live sandboxes against quota.
 func (s *Store) CountUserSandboxes(ctx context.Context, userID string) (int, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
@@ -259,13 +267,13 @@ func (s *Store) CountUserCommittedSandboxes(ctx context.Context, userID string) 
 	defer s.dbMu.RUnlock()
 	var count int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes
-		WHERE created_by = ? AND status != 'destroyed' AND status != 'creating'`, userID).Scan(&count)
+		WHERE created_by = ? AND status != 'destroyed' AND `+visibleSandbox, userID).Scan(&count)
 	return count, err
 }
 
 func countUserSandboxes(ctx context.Context, db rowQuerier, userID string) (int, error) {
 	var count int
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE created_by = ? AND status != 'destroyed'`, userID).Scan(&count)
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE created_by = ? AND status NOT IN ('destroyed', 'destroying')`, userID).Scan(&count)
 	return count, err
 }
 
@@ -278,7 +286,10 @@ func (s *Store) UpdateSandboxStatus(ctx context.Context, id, status string) erro
 type sandboxStatusArgs struct{ ID, Status string }
 
 func applyUpdateSandboxStatus(ctx context.Context, tx *sql.Tx, _ CommandHeader, a sandboxStatusArgs) error {
-	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET status = ?, restart_pending = CASE WHEN ? = 'stopped' THEN restart_pending ELSE 0 END WHERE id = ?`, a.Status, a.Status, a.ID)
+	// A lifecycle update queued before the tombstone can arrive after it.
+	_, err := tx.ExecContext(ctx, `UPDATE sandboxes
+		SET status = ?, restart_pending = CASE WHEN ? = 'stopped' THEN restart_pending ELSE 0 END
+		WHERE id = ? AND status NOT IN ('destroying', 'destroyed')`, a.Status, a.Status, a.ID)
 	return err
 }
 
@@ -289,15 +300,14 @@ func (s *Store) UpdateSandboxEngine(ctx context.Context, id, engineID, ip string
 type sandboxEngineArgs struct{ ID, EngineID, IP string }
 
 func applyUpdateSandboxEngine(ctx context.Context, tx *sql.Tx, _ CommandHeader, a sandboxEngineArgs) error {
-	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET engine_id = ?, ip = ? WHERE id = ?`, a.EngineID, a.IP, a.ID)
+	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET engine_id = ?, ip = ?
+		WHERE id = ? AND status NOT IN ('destroying', 'destroyed')`, a.EngineID, a.IP, a.ID)
 	return err
 }
 
 // RenameSandbox updates the user-visible name of a sandbox, scoped to the
-// owning user. The partial unique index idx_sandboxes_user_name (see
-// store.go) enforces per-user name uniqueness among non-destroyed sandboxes;
-// a taken name is ErrConflict. ErrNotFound if no row matches the (id, userID)
-// pair — same semantics as DeleteSandbox.
+// owning user. The partial unique index lets a new sandbox take the name of
+// a sandbox that's already gone from the API. A taken name is ErrConflict.
 func (s *Store) RenameSandbox(ctx context.Context, userID, id, newName string) error {
 	return s.propose(ctx, cmdRenameSandbox, commandV1, renameSandboxArgs{UserID: userID, ID: id, NewName: newName}, nil)
 }
@@ -428,7 +438,8 @@ func (s *Store) StopSandbox(ctx context.Context, id string) error {
 }
 
 func applyStopSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, id string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = 0 WHERE id = ?`, now(ctx), id)
+	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = 0
+		WHERE id = ? AND status NOT IN ('destroying', 'destroyed')`, now(ctx), id)
 	return err
 }
 
@@ -441,7 +452,8 @@ func (s *Store) StopSandboxUnexpected(ctx context.Context, id string) error {
 }
 
 func applyStopSandboxUnexpected(ctx context.Context, tx *sql.Tx, _ CommandHeader, id string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = keep_hot WHERE id = ?`, now(ctx), id)
+	_, err := tx.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = keep_hot
+		WHERE id = ? AND status NOT IN ('destroying', 'destroyed')`, now(ctx), id)
 	return err
 }
 
@@ -459,6 +471,33 @@ func applyClearRestartPending(ctx context.Context, tx *sql.Tx, _ CommandHeader, 
 // went down without being asked and have not been restarted since.
 func (s *Store) ListRestartPending(ctx context.Context, node string) ([]Sandbox, error) {
 	return s.listSandboxes(ctx, `WHERE node IN ('', ?) AND restart_pending = 1 AND keep_hot = 1 AND status = 'stopped'`, node)
+}
+
+// TombstoneSandbox makes a destroy visible even when the owner cannot serve
+// the request. Only that owner will destroy the guest and its files.
+func (s *Store) TombstoneSandbox(ctx context.Context, userID, id, node string) error {
+	return s.propose(ctx, cmdTombstoneSandbox, commandV1, sandboxTombstoneArgs{UserID: userID, ID: id, Node: node}, nil)
+}
+
+type sandboxTombstoneArgs struct{ UserID, ID, Node string }
+
+func applyTombstoneSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, a sandboxTombstoneArgs) error {
+	res, err := tx.ExecContext(ctx, `UPDATE sandboxes SET status = 'destroying', restart_pending = 0, shell_token_hash = ''
+		WHERE id = ? AND created_by = ? AND node = ? AND status NOT IN ('creating', 'destroyed')`, a.ID, a.UserID, a.Node)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return wrap(ErrNotFound, "sandbox %q not found", a.ID)
+	}
+	// Release references in the same commit as the status change, so no
+	// alias, attachment, or guest credential needs the owner's replica.
+	for _, table := range [...]string{"publish_rules", "volume_attachments", "sandbox_volumes", "secret_grants", "sandbox_cas"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE sandbox_id = ?`, a.ID); err != nil {
+			return fmt.Errorf("tombstone sandbox: delete %s: %w", table, err)
+		}
+	}
+	return nil
 }
 
 // DeleteSandbox removes a sandbox scoped to a user.

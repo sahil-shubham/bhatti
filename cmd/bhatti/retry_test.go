@@ -266,3 +266,75 @@ func TestDialWSQuotaRefusalReturnsResponse(t *testing.T) {
 		t.Fatalf("attempts = %d, want 1", attempts)
 	}
 }
+
+func TestClusterRetryOnlyReplaysKnownRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, code, after string
+		stream, retry             bool
+	}{
+		{"owner down", http.MethodPost, "node_unavailable", "2", false, true},
+		{"replica not ready", http.MethodGet, "cluster_unavailable", "2", false, true},
+		{"ambiguous write", http.MethodPost, "cluster_unavailable", "", false, false},
+		{"other 503", http.MethodGet, "capacity_unavailable", "2", false, false},
+		{"non-replayable body", http.MethodPost, "node_unavailable", "2", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests int
+			const payload = `{"command":["echo","hello"]}`
+			refusal := `{"error":"temporarily unavailable","code":"` + tc.code + `"}`
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.method == http.MethodPost {
+					if got, _ := io.ReadAll(r.Body); string(got) != payload {
+						t.Errorf("server received body %q, want %s", got, payload)
+					}
+				}
+				mu.Lock()
+				requests++
+				attempt := requests
+				mu.Unlock()
+				if attempt == 1 {
+					if tc.after != "" {
+						w.Header().Set("Retry-After", tc.after)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					io.WriteString(w, refusal)
+					return
+				}
+				io.WriteString(w, `{"ok":true}`)
+			}))
+			defer srv.Close()
+			slept := useTestAPI(t, srv.URL)
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(payload)
+				if tc.stream {
+					body = io.NopCloser(body)
+				}
+			}
+			req, err := http.NewRequest(tc.method, srv.URL+"/sandboxes", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := httpClient().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.retry {
+				if resp.StatusCode != http.StatusOK || string(got) != `{"ok":true}` || requests != 2 ||
+					len(*slept) != 1 || (*slept)[0] != 2*time.Second {
+					t.Fatalf("status=%d, body=%s, attempts=%d, wait=%v; want successful replay after 2s", resp.StatusCode, got, requests, *slept)
+				}
+			} else if resp.StatusCode != http.StatusServiceUnavailable || string(got) != refusal || requests != 1 || len(*slept) != 0 {
+				t.Fatalf("status=%d, body=%s, attempts=%d, wait=%v; want original refusal, no retry", resp.StatusCode, got, requests, *slept)
+			}
+		})
+	}
+}

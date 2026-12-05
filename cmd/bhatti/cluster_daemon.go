@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -147,9 +148,14 @@ func startClusterStack(parent context.Context, cfg *pkg.Config, id clusterIdenti
 		})
 	} else {
 		_ = mux.Listener(transport.ALPNJoin).Close()
+		_ = mux.Listener(transport.ALPNHTTP).Close()
 	}
 	stack.workers.Go(func() { n.RunAutopromotion(ctx, st) })
-	stack.workers.Go(func() { stack.runStoreMaintenance(ctx, st, id, *cfg.Cluster) })
+	stack.workers.Go(func() { n.RunMemberDown(ctx, st) })
+	if id.Role == "member" {
+		stack.workers.Go(func() { n.RunHealth(ctx, st) })
+	}
+	stack.workers.Go(func() { stack.runStoreMaintenance(ctx, st, id, cfg) })
 	return stack, nil
 }
 
@@ -160,6 +166,35 @@ func (s *clusterStack) Close() {
 		slog.Error("cluster.shutdown_failed", "error", err)
 	}
 	_ = s.mux.Close()
+}
+
+func (s *clusterStack) serveMemberHTTP(handler http.Handler) *http.Server {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// A pooled connection may outlive the membership it negotiated.
+			if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || !s.node.HasRaftMember(r.TLS.PeerCertificates[0].Subject.CommonName) {
+				w.Header().Set("Connection", "close")
+				http.Error(w, "not a cluster member", http.StatusForbidden)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
+		Protocols:         protocols,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(s.mux.Listener(transport.ALPNHTTP)); err != http.ErrServerClosed {
+			slog.Error("cluster.http_listener_failed", "error", err)
+		}
+	}()
+	return srv
+}
+
+func (s *clusterStack) snapshotCopies(srv *server.Server) *server.SnapshotCopies {
+	return server.NewSnapshotCopies(srv, s.mux)
 }
 
 func checkCommandGate(st *store.Store, n *cluster.Node, typ string, version int) error {
@@ -196,12 +231,17 @@ func containsMember(members []store.Member, name string) bool {
 	return false
 }
 
-func (s *clusterStack) runStoreMaintenance(ctx context.Context, st *store.Store, id clusterIdentity, cfg pkg.ClusterConfig) {
+func (s *clusterStack) runStoreMaintenance(ctx context.Context, st *store.Store, id clusterIdentity, cfg *pkg.Config) {
 	self := store.Member{
-		Name: id.Name, Address: cfg.Advertise, Role: id.Role, Version: version,
+		Name: id.Name, Address: cfg.Cluster.Advertise, Role: id.Role, Version: version,
 		CommandVersions: st.MaxCommandVersions(), SchemaVersion: st.SchemaVersion(),
 	}
 	advertised := false
+	var capacity capacityAdvertiser
+	if id.Role == "member" {
+		capacity = newCapacityAdvertiser(cfg)
+	}
+	var nextExpiry time.Time
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -220,6 +260,13 @@ func (s *clusterStack) runStoreMaintenance(ctx context.Context, st *store.Store,
 			if err := migrateClusterStore(attempt, st, s.node); err != nil {
 				slog.Debug("cluster.migration_waiting", "error", err)
 			}
+			if at := time.Now(); !at.Before(nextExpiry) {
+				nextExpiry = at.Add(5 * time.Second)
+				expireReservationLeases(attempt, st, at)
+			}
+		}
+		if advertised && id.Role == "member" && s.node.HasRaftMember(id.Name) {
+			capacity.refresh(attempt, st, id.Name)
 		}
 		cancel()
 		select {

@@ -31,6 +31,8 @@ var (
 	// operation: it can't be deleted while attached, and an attachment that
 	// would break its single-writer rule is refused.
 	ErrVolumeAttached = errors.New("volume is attached")
+
+	ErrVolumeWrongNode = errors.New("volume is on a different node")
 )
 
 // ClusterUpgradePending refuses a proposal before it reaches the log when its

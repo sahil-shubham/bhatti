@@ -20,6 +20,7 @@ import (
 
 	"github.com/sahil-shubham/bhatti/pkg"
 	"github.com/sahil-shubham/bhatti/pkg/backup"
+	"github.com/sahil-shubham/bhatti/pkg/cluster"
 	"github.com/sahil-shubham/bhatti/pkg/collector"
 	"github.com/sahil-shubham/bhatti/pkg/engine"
 	"github.com/sahil-shubham/bhatti/pkg/engine/krucible"
@@ -189,6 +190,12 @@ func runDaemon() {
 	}
 	if clusterStack != nil {
 		srvOpts = append(srvOpts, server.WithClusterBarrier(clusterStack.node.Barrier))
+		srvOpts = append(srvOpts, server.WithClusterHealth(clusterStack.node.Healthy))
+		forwarder := server.NewForwarder(nodeName, func(ctx context.Context, name string) (net.Conn, error) {
+			return cluster.DialMemberHTTP(ctx, clusterStack.mux, st, name)
+		})
+		defer forwarder.CloseIdleConnections()
+		srvOpts = append(srvOpts, server.WithForwarder(forwarder))
 	}
 
 	// Configure backup backend if S3 is configured
@@ -230,6 +237,12 @@ func runDaemon() {
 	}
 	srv := server.New(eng, st, cfg.DataDir, srvOpts...)
 
+	var snapshotCopies *server.SnapshotCopies
+	if clusterStack != nil {
+		snapshotCopies = clusterStack.snapshotCopies(srv)
+		snapshotCopies.Start()
+	}
+
 	srv.StartEventRecorder()
 	reconcile := func(ctx context.Context) error {
 		// The engine already adopted its VMs, so interrupted boots can be
@@ -267,11 +280,19 @@ func runDaemon() {
 		srv.StartCredentialBroker()
 	}
 
+	var fence *publicFence
+	var stopFence func()
+	if clusterStack != nil && (len(cfg.Domains) > 0 || cfg.Listen != "" || cfg.PublicProxyListen != "") {
+		fence, stopFence = startPublicFence(clusterStack.node)
+	}
 	var servers []*http.Server
 	if len(cfg.Domains) > 0 {
-		servers = startDomainMode(cfg, eng, st, srv)
+		servers = startDomainMode(cfg, eng, st, srv, fence)
 	} else {
-		servers = startPlainMode(cfg, eng, st, srv)
+		servers = startPlainMode(cfg, eng, st, srv, fence)
+	}
+	if clusterStack != nil {
+		servers = append(servers, clusterStack.serveMemberHTTP(snapshotCopies.MemberHandler(srv.MemberHandler())))
 	}
 
 	// Start metrics snapshots now that public proxy is wired up.
@@ -318,6 +339,9 @@ func runDaemon() {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	sig := <-sigCh
 	slog.Info("shutting down", "signal", sig)
+	if stopFence != nil {
+		stopFence()
+	}
 
 	// Drain HTTP connections (30s timeout for safety). Event streams first: a
 	// follow stream is an active request until it is ended, so each one would
@@ -459,7 +483,7 @@ func serveControlSocket(cfg *pkg.Config, srv http.Handler) *http.Server {
 
 // startPlainMode serves the control API on the unix socket (always) and,
 // optionally, on cfg.Listen (TCP) for dev/remote; empty Listen = socket only.
-func startPlainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *server.Server) []*http.Server {
+func startPlainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *server.Server, fence *publicFence) []*http.Server {
 	servers := []*http.Server{serveControlSocket(cfg, srv)}
 
 	if cfg.Listen != "" {
@@ -477,7 +501,7 @@ func startPlainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *se
 					"network", "http://"+lanIP+port,
 				)
 			}
-			if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
+			if err := servePublic(fence, httpServer, false); err != http.ErrServerClosed {
 				slog.Error("server failed", "error", err)
 				os.Exit(1)
 			}
@@ -492,6 +516,7 @@ func startPlainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *se
 			return srv.EnsureHot(ctx, engineID)
 		})
 		pubHandler.SetRecordEvent(func(e store.Event) { srv.RecordEvent(e) })
+		srv.SetPublicProxy(pubHandler)
 		pubServer := &http.Server{
 			Addr:         cfg.PublicProxyListen,
 			Handler:      http.HandlerFunc(pubHandler.ServeHTTPPathBased),
@@ -502,7 +527,7 @@ func startPlainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *se
 		servers = append(servers, pubServer)
 		go func() {
 			slog.Info("public proxy listening", "addr", cfg.PublicProxyListen)
-			if err := pubServer.ListenAndServe(); err != http.ErrServerClosed {
+			if err := servePublic(fence, pubServer, false); err != http.ErrServerClosed {
 				slog.Error("public proxy failed", "error", err)
 			}
 		}()
@@ -518,7 +543,7 @@ func redirectHTTPS(w http.ResponseWriter, r *http.Request) {
 }
 
 // startDomainMode starts :443 + :80 (redirect) + the local control socket.
-func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *server.Server) []*http.Server {
+func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *server.Server, fence *publicFence) []*http.Server {
 	var servers []*http.Server
 
 	// Create public proxy handler and attach to server for host-based routing
@@ -564,7 +589,7 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 		for _, d := range cfg.Domains {
 			slog.Info("bhatti listening (domain mode)", "api", "https://"+d.APIHost, "proxy", "https://*."+d.ProxyZone)
 		}
-		if err := httpsServer.ListenAndServeTLS("", ""); err != http.ErrServerClosed {
+		if err := servePublic(fence, httpsServer, true); err != http.ErrServerClosed {
 			slog.Error("HTTPS server failed", "error", err)
 			os.Exit(1)
 		}
@@ -577,7 +602,7 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 	}
 	servers = append(servers, httpServer)
 	go func() {
-		if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
+		if err := servePublic(fence, httpServer, false); err != http.ErrServerClosed {
 			slog.Error("HTTP redirect server failed", "error", err)
 		}
 	}()

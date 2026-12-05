@@ -15,6 +15,7 @@ type SnapshotRecord struct {
 	UserID        string    `json:"user_id"`
 	Name          string    `json:"name"`
 	SourceSandbox string    `json:"source_sandbox"`
+	Node          string    `json:"-"`
 	MemPath       string    `json:"-"`
 	VMPath        string    `json:"-"`
 	RootfsPath    string    `json:"-"`
@@ -73,6 +74,16 @@ const snapshotCols = `id, user_id, name, source_sandbox, mem_path, vm_path,
 // CreateSnapshot records snap and, with it, what it holds in Source and
 // Substitution, all or nothing.
 func (s *Store) CreateSnapshot(ctx context.Context, snap SnapshotRecord) error {
+	return s.propose(ctx, cmdCreateSnapshot, commandV1, snapshotArgs(snap), nil)
+}
+
+// CreateSnapshotWithCopy records an owned snapshot and its durable original
+// in the same command, so placement never sees a record without a source.
+func (s *Store) CreateSnapshotWithCopy(ctx context.Context, snap SnapshotRecord, size int64) error {
+	return s.propose(ctx, cmdCreateSnapshot, commandV2, createSnapshotCopyArgs{snapshotArgs(snap), size}, nil)
+}
+
+func snapshotArgs(snap SnapshotRecord) createSnapshotArgs {
 	a := createSnapshotArgs{
 		ID: snap.ID, UserID: snap.UserID, Name: snap.Name, SourceSandbox: snap.SourceSandbox,
 		MemPath: snap.MemPath, VMPath: snap.VMPath, RootfsPath: snap.RootfsPath, ConfigPath: snap.ConfigPath,
@@ -90,7 +101,7 @@ func (s *Store) CreateSnapshot(ctx context.Context, snap SnapshotRecord) error {
 			}
 		}
 	}
-	return s.propose(ctx, cmdCreateSnapshot, commandV1, a, nil)
+	return a
 }
 
 type createSnapshotArgs struct {
@@ -101,6 +112,27 @@ type createSnapshotArgs struct {
 	Source                                                SnapshotSource
 	CA                                                    *snapshotCAArgs
 	Grants                                                []snapshotGrantArgs
+}
+
+type createSnapshotCopyArgs struct {
+	Record createSnapshotArgs
+	Size   int64
+}
+
+func applyCreateSnapshotWithCopy(ctx context.Context, tx *sql.Tx, h CommandHeader, a createSnapshotCopyArgs) error {
+	if h.Proposer == "" {
+		return wrap(ErrConflict, "snapshot source must be a member")
+	}
+	if err := applyCreateSnapshot(ctx, tx, h, a.Record); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET node = ? WHERE id = ?`, h.Proposer, a.Record.ID); err != nil {
+		return err
+	}
+	at := now(ctx).Format(snapshotCopyTime)
+	_, err := tx.ExecContext(ctx, `INSERT INTO snapshot_copies (snapshot_id, node, state, size, created_at, updated_at)
+		VALUES (?, ?, 'ready', ?, ?, ?)`, a.Record.ID, h.Proposer, a.Size, at, at)
+	return err
 }
 
 type snapshotCAArgs struct {
@@ -168,6 +200,7 @@ func scanSnapshot(row scanner) (*SnapshotRecord, error) {
 		&snap.MemPath, &snap.VMPath, &snap.RootfsPath, &snap.ConfigPath,
 		&snap.ManifestJSON, &snap.SizeMB, &snap.CreatedAt,
 		&snap.Source.Image, &snap.Source.DiskSizeMB, &hasInit, &recordedAt,
+		&snap.Node,
 	); err != nil {
 		return nil, err
 	}
@@ -179,12 +212,27 @@ func scanSnapshot(row scanner) (*SnapshotRecord, error) {
 	return &snap, nil
 }
 
+func snapshotQuery(ctx context.Context, db rowQuerier) (string, error) {
+	available, err := snapshotCopiesAvailable(ctx, db)
+	if err != nil {
+		return "", err
+	}
+	if !available {
+		return `SELECT ` + snapshotCols + `, '' FROM snapshots WHERE user_id = ?`, nil
+	}
+	return `SELECT ` + snapshotCols + `, node FROM snapshots WHERE user_id = ?
+		AND NOT EXISTS (SELECT 1 FROM snapshot_copies WHERE snapshot_id = snapshots.id AND state = 'deleting')`, nil
+}
+
 // GetSnapshot retrieves a snapshot by user and name, with its Substitution.
 func (s *Store) GetSnapshot(ctx context.Context, userID, name string) (*SnapshotRecord, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	snap, err := scanSnapshot(s.db.QueryRowContext(
-		ctx, `SELECT `+snapshotCols+` FROM snapshots WHERE user_id = ? AND name = ?`, userID, name))
+	query, err := snapshotQuery(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := scanSnapshot(s.db.QueryRowContext(ctx, query+` AND name = ?`, userID, name))
 	if err != nil {
 		return nil, noRows(err, "snapshot %q not found", name)
 	}
@@ -238,8 +286,11 @@ func snapshotSubstitution(ctx context.Context, db *sql.DB, snapshotID string) (S
 func (s *Store) ListSnapshots(ctx context.Context, userID string) ([]SnapshotRecord, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	rows, err := s.db.QueryContext(
-		ctx, `SELECT `+snapshotCols+` FROM snapshots WHERE user_id = ?`, userID)
+	query, err := snapshotQuery(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, query, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +318,10 @@ func applyDeleteSnapshot(ctx context.Context, tx *sql.Tx, _ CommandHeader, a own
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM snapshots WHERE user_id = ? AND name = ?`, a.UserID, a.Name).Scan(&id); err != nil {
 		return noRows(err, "snapshot %q not found", a.Name)
 	}
+	return deleteSnapshotRecord(ctx, tx, id)
+}
+
+func deleteSnapshotRecord(ctx context.Context, tx *sql.Tx, id string) error {
 	for _, stmt := range []string{
 		`DELETE FROM snapshot_cas WHERE snapshot_id = ?`,
 		`DELETE FROM snapshot_grants WHERE snapshot_id = ?`,

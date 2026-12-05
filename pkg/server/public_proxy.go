@@ -28,6 +28,7 @@ var errServerBusy = fmt.Errorf("server busy")
 type PublicProxyHandler struct {
 	engine      engine.Engine
 	store       *store.Store
+	server      *Server
 	limiter     *publicRateLimiter
 	resumeSem   chan struct{}
 	resumeGroup singleflight.Group                               // coalesces concurrent resumes per sandbox
@@ -51,7 +52,7 @@ type PublicProxyHandler struct {
 // touchActivity, store status updates, and VM state persistence. PublicProxyHandler
 // wraps it with singleflight coalescing and bounded concurrency.
 func NewPublicProxyHandler(eng engine.Engine, st *store.Store, resumeSem chan struct{}, onActivity func(engineID string), onEnsureHot func(ctx context.Context, engineID string) error) *PublicProxyHandler {
-	return &PublicProxyHandler{
+	h := &PublicProxyHandler{
 		engine:      eng,
 		store:       st,
 		limiter:     newPublicRateLimiter(),
@@ -60,6 +61,8 @@ func NewPublicProxyHandler(eng engine.Engine, st *store.Store, resumeSem chan st
 		onActivity:  onActivity,
 		onEnsureHot: onEnsureHot,
 	}
+	st.OnPublicRoutesChanged(h.routeCache.invalidateChanged)
+	return h
 }
 
 // SetRecordEvent sets the event recording callback.
@@ -73,6 +76,7 @@ func (h *PublicProxyHandler) SetRecordEvent(fn func(store.Event)) {
 type resolvedRoute struct {
 	engineID  string
 	sandboxID string
+	node      string
 	port      int
 	hasInit   bool // an --init app restarts at boot, so it's worth waiting for after a cold wake
 }
@@ -90,6 +94,7 @@ type routeCache struct {
 	mu      sync.Mutex
 	entries map[string]*list.Element // alias → element in order
 	order   *list.List               // front = MRU, back = LRU; values are *routeCacheNode
+	epoch   atomic.Uint64
 }
 
 type routeCacheNode struct {
@@ -117,9 +122,17 @@ func (rc *routeCache) Get(alias string) (resolvedRoute, bool) {
 	return e.Value.(*routeCacheNode).route, true
 }
 
-func (rc *routeCache) Set(alias string, route resolvedRoute) {
+func (rc *routeCache) Set(alias string, route resolvedRoute, epoch uint64) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
+	// A lookup can overlap an apply. Don't reinsert its old route after
+	// the apply's invalidation, even when that alias was not cached yet.
+	if rc.epoch.Load() != epoch {
+		return
+	}
+	if rc.entries == nil {
+		rc.entries = make(map[string]*list.Element)
+	}
 	if e, ok := rc.entries[alias]; ok {
 		e.Value.(*routeCacheNode).route = route
 		rc.order.MoveToFront(e)
@@ -139,6 +152,7 @@ func (rc *routeCache) Set(alias string, route resolvedRoute) {
 func (rc *routeCache) Invalidate(alias string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
+	rc.epoch.Add(1)
 	if e, ok := rc.entries[alias]; ok {
 		delete(rc.entries, alias)
 		rc.order.Remove(e)
@@ -146,18 +160,32 @@ func (rc *routeCache) Invalidate(alias string) {
 }
 
 // InvalidateSandbox removes all cached routes for a sandbox. This is
-// O(N) in the cache size but unavoidable: we have to walk the whole
-// map to find matches by sandboxID. It only runs on destroy, not on
-// hot path Get/Set.
+// O(N) in the cache size: the changed row can have several aliases.
 func (rc *routeCache) InvalidateSandbox(sandboxID string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
+	rc.epoch.Add(1)
 	for k, e := range rc.entries {
 		node := e.Value.(*routeCacheNode)
 		if node.route.sandboxID == sandboxID {
 			delete(rc.entries, k)
 			rc.order.Remove(e)
 		}
+	}
+}
+
+func (rc *routeCache) invalidateChanged(change store.PublicRouteChange) {
+	switch {
+	case change.Alias != "":
+		rc.Invalidate(change.Alias)
+	case change.SandboxID != "":
+		rc.InvalidateSandbox(change.SandboxID)
+	default:
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		rc.epoch.Add(1)
+		rc.entries = nil
+		rc.order.Init()
 	}
 }
 
@@ -269,6 +297,11 @@ func extractIP(remoteAddr string) string {
 // ServeHTTPPathBased handles requests with path-based alias routing:
 // /<alias>/rest/of/path
 func (h *PublicProxyHandler) ServeHTTPPathBased(w http.ResponseWriter, r *http.Request) {
+	stripMemberHeaders(r.Header)
+	h.serveHTTPPathBased(w, r)
+}
+
+func (h *PublicProxyHandler) serveHTTPPathBased(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	if path == "" {
 		errResp(w, 404, "not found")
@@ -280,10 +313,86 @@ func (h *PublicProxyHandler) ServeHTTPPathBased(w http.ResponseWriter, r *http.R
 		alias = path[:idx]
 		rest = path[idx:]
 	}
+	if h.server != nil && h.server.forwarder != nil {
+		r = r.WithContext(context.WithValue(r.Context(), pathProxyKey, true))
+	}
 	h.proxyToAlias(w, r, alias, rest)
 }
 
 // --- Core Proxy Logic ---
+
+func (h *PublicProxyHandler) lookupAlias(ctx context.Context, alias string, barrier func(context.Context) error) (resolvedRoute, bool, error) {
+	epoch := h.routeCache.epoch.Load()
+	if route, ok := h.routeCache.Get(alias); ok {
+		return route, true, nil
+	}
+	route, err := lookupWithBarrier(ctx, barrier, func(ctx context.Context) (resolvedRoute, error) {
+		rule, err := h.store.GetPublishRuleByAlias(ctx, alias)
+		if err != nil {
+			return resolvedRoute{}, err
+		}
+		sb, err := h.store.GetSandboxByID(ctx, rule.SandboxID)
+		if err != nil {
+			return resolvedRoute{}, err
+		}
+		if sb.Status == "destroyed" || sb.Status == "destroying" {
+			return resolvedRoute{}, store.ErrNotFound
+		}
+		return resolvedRoute{engineID: sb.EngineID, sandboxID: sb.ID, node: sb.Node, port: rule.Port, hasInit: sb.HasInit}, nil
+	})
+	if err == nil {
+		h.routeCache.Set(alias, route, epoch)
+	}
+	return route, false, err
+}
+
+func (h *PublicProxyHandler) routeAlias(w http.ResponseWriter, r *http.Request, alias string) (resolvedRoute, bool, bool) {
+	var barrier func(context.Context) error
+	var forwarder Forwarder
+	if h.server != nil {
+		barrier, forwarder = h.server.clusterBarrier, h.server.forwarder
+	}
+	forwarded := r.Header.Get(headerForwardedBy) != ""
+	for attempt := 0; ; attempt++ {
+		route, cached, err := h.lookupAlias(r.Context(), alias, barrier)
+		if err != nil {
+			if forwarded {
+				writeMisdirected(w, r)
+			} else {
+				errResp(w, http.StatusNotFound, "not found")
+			}
+			return resolvedRoute{}, false, false
+		}
+		node := route.node
+		if forwarder == nil || node == "" || node == forwarder.Self() {
+			return route, cached, true
+		}
+		if forwarded {
+			writeMisdirected(w, r)
+			return resolvedRoute{}, false, false
+		}
+		_, down, err := h.store.MemberEndpoint(r.Context(), node)
+		if err != nil || down {
+			writeNodeUnavailable(w, node)
+			return resolvedRoute{}, false, false
+		}
+		rw := newMemberResponseWriter(w, attempt == 0)
+		if err := forwarder.ForwardTo(rw, r, node); err != nil {
+			slog.Debug("cluster.forward_dial_failed", "node", node, "error", err)
+			writeNodeUnavailable(w, node)
+			return resolvedRoute{}, false, false
+		}
+		if !rw.misdirected {
+			return resolvedRoute{}, false, false
+		}
+		if !catchUp(r.Context(), barrier) {
+			writeMisdirected(w, r)
+			return resolvedRoute{}, false, false
+		}
+		h.routeCache.Invalidate(alias)
+		barrier = nil
+	}
+}
 
 func (h *PublicProxyHandler) proxyToAlias(w http.ResponseWriter, r *http.Request, alias, path string) {
 	start := time.Now()
@@ -294,27 +403,9 @@ func (h *PublicProxyHandler) proxyToAlias(w http.ResponseWriter, r *http.Request
 	defer cancel()
 	r = r.WithContext(ctx)
 
-	// Resolve alias → route. Cache first, then SQLite.
-	// Alias lookup BEFORE rate limiting — unknown aliases get fast 404.
-	route, cached := h.routeCache.Get(alias)
-	if !cached {
-		rule, err := h.store.GetPublishRuleByAlias(r.Context(), alias)
-		if err != nil {
-			errResp(w, 404, "not found")
-			return
-		}
-		sb, err := h.store.GetSandboxByID(r.Context(), rule.SandboxID)
-		if err != nil || sb.Status == "destroyed" {
-			errResp(w, 404, "not found")
-			return
-		}
-		route = resolvedRoute{
-			engineID:  sb.EngineID,
-			sandboxID: sb.ID,
-			port:      rule.Port,
-			hasInit:   sb.HasInit,
-		}
-		h.routeCache.Set(alias, route)
+	route, cached, local := h.routeAlias(w, r, alias)
+	if !local {
+		return
 	}
 
 	// Rate limit AFTER alias validation.
@@ -392,8 +483,10 @@ func (h *PublicProxyHandler) proxyToAlias(w http.ResponseWriter, r *http.Request
 			}
 			req.Header.Set("X-Forwarded-Proto", schemeOf(r))
 			req.Header.Set("X-Forwarded-Host", r.Host)
+			stripMemberHeaders(req.Header)
 		},
-		FlushInterval: -1,
+		ModifyResponse: stripMemberResponse,
+		FlushInterval:  -1,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			h.requestsError.Add(1)
 			slog.Warn("public proxy error", "alias", alias, "error", err)

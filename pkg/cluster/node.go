@@ -84,6 +84,7 @@ type Node struct {
 	ops   sync.WaitGroup
 
 	membershipMu sync.Mutex
+	health       nodeHealth
 	shutdownOnce sync.Once
 	shutdownErr  error
 }

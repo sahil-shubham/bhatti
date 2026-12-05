@@ -438,7 +438,8 @@ func snapshotExportOwner(dataDir, snapDir string) (string, error) {
 		return "", err
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) != 2 || parts[0] == ".." || !archiveFileName.MatchString(parts[0]) || !archiveFileName.MatchString(parts[1]) {
+	if len(parts) != 2 || !archiveFileName.MatchString(parts[0]) ||
+		!archiveFileName.MatchString(strings.TrimPrefix(parts[1], ".copy-")) {
 		return "", nil
 	}
 	// A snapshots/ mount may be shared, but a tenant or snapshot symlink

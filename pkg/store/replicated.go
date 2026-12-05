@@ -49,7 +49,7 @@ func appliedIndex(ctx context.Context, db rowQuerier) (uint64, error) {
 func (s *Store) ApplyCommand(ctx context.Context, index uint64, data []byte) []byte {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	value, err := applyReplicated(ctx, s.db, index, data)
+	value, err := s.applyReplicated(ctx, index, data)
 	response, marshalErr := json.Marshal(CommandResult{Value: value, Err: toWireError(err)})
 	if marshalErr != nil {
 		return []byte(`{"e":{"k":"internal","m":"store: invalid command result"}}`)
@@ -57,8 +57,8 @@ func (s *Store) ApplyCommand(ctx context.Context, index uint64, data []byte) []b
 	return response
 }
 
-func applyReplicated(ctx context.Context, db *sql.DB, index uint64, data []byte) (json.RawMessage, error) {
-	tx, err := db.BeginTx(ctx, nil)
+func (s *Store) applyReplicated(ctx context.Context, index uint64, data []byte) (json.RawMessage, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +114,9 @@ func applyReplicated(ctx context.Context, db *sql.DB, index uint64, data []byte)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	if applyErr == nil {
+		s.notifyPublicRoutesChanged(cmd.Type, args)
 	}
 	return encoded, applyErr
 }

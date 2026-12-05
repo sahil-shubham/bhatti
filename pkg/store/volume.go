@@ -308,11 +308,26 @@ func (s *Store) DeletePersistentVolume(ctx context.Context, userID, name string)
 	return s.propose(ctx, cmdDeletePersistentVolume, commandV1, ownedNameArgs{UserID: userID, Name: name}, nil)
 }
 
+// DeletePersistentVolumeByID cannot delete a replacement that claimed the
+// name after the request resolved the volume's owner.
+func (s *Store) DeletePersistentVolumeByID(ctx context.Context, userID, name, id string) error {
+	return s.propose(ctx, cmdDeletePersistentVolume, commandV2, routedVolumeArgs{UserID: userID, Name: name, ID: id}, nil)
+}
+
+type routedVolumeArgs struct{ UserID, Name, ID string }
+
 func applyDeletePersistentVolume(ctx context.Context, tx *sql.Tx, _ CommandHeader, a ownedNameArgs) error {
-	userID, name := a.UserID, a.Name
+	return deletePersistentVolume(ctx, tx, a.UserID, a.Name, "")
+}
+
+func applyDeletePersistentVolumeByID(ctx context.Context, tx *sql.Tx, _ CommandHeader, a routedVolumeArgs) error {
+	return deletePersistentVolume(ctx, tx, a.UserID, a.Name, a.ID)
+}
+
+func deletePersistentVolume(ctx context.Context, tx *sql.Tx, userID, name, id string) error {
 	var volID string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM volumes_v2 WHERE user_id = ? AND name = ?`,
-		userID, name).Scan(&volID)
+	err := tx.QueryRowContext(ctx, `SELECT id FROM volumes_v2 WHERE user_id = ? AND name = ? AND (? = '' OR id = ?)`,
+		userID, name, id, id).Scan(&volID)
 	if err != nil {
 		return noRows(err, "volume %q not found", name)
 	}
@@ -341,12 +356,28 @@ func (s *Store) AttachPersistentVolume(ctx context.Context, userID, name, sandbo
 	}, nil)
 }
 
+// AttachPlacedVolume verifies ownership in the attachment transaction, since
+// a same-name volume can be deleted and re-created on a different member.
+func (s *Store) AttachPlacedVolume(ctx context.Context, userID, name, sandboxID, mount string, readOnly bool) error {
+	return s.propose(ctx, cmdAttachPersistentVolume, commandV2, attachPersistentVolumeArgs{
+		UserID: userID, Name: name, SandboxID: sandboxID, Mount: mount, ReadOnly: readOnly,
+	}, nil)
+}
+
 type attachPersistentVolumeArgs struct {
 	UserID, Name, SandboxID, Mount string
 	ReadOnly                       bool
 }
 
 func applyAttachPersistentVolume(ctx context.Context, tx *sql.Tx, _ CommandHeader, a attachPersistentVolumeArgs) error {
+	return attachPersistentVolume(ctx, tx, a, false)
+}
+
+func applyAttachPlacedVolume(ctx context.Context, tx *sql.Tx, _ CommandHeader, a attachPersistentVolumeArgs) error {
+	return attachPersistentVolume(ctx, tx, a, true)
+}
+
+func attachPersistentVolume(ctx context.Context, tx *sql.Tx, a attachPersistentVolumeArgs, placed bool) error {
 	userID, name, readOnly := a.UserID, a.Name, a.ReadOnly
 	var volID, status string
 	err := tx.QueryRowContext(ctx, `SELECT id, status FROM volumes_v2 WHERE user_id = ? AND name = ?`,
@@ -356,6 +387,20 @@ func applyAttachPersistentVolume(ctx context.Context, tx *sql.Tx, _ CommandHeade
 	}
 	if status == "creating" {
 		return fmt.Errorf("volume %q is being created, retry shortly", name)
+	}
+	if placed {
+		var local bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM sandboxes s JOIN volumes_v2 v ON v.id = ?
+			WHERE s.id = ? AND s.created_by = ? AND s.status = 'creating'
+			AND s.node = COALESCE(NULLIF(v.node, ''), `+originalMemberSQL+`))`,
+			volID, a.SandboxID, a.UserID).Scan(&local)
+		if err != nil {
+			return err
+		}
+		if !local {
+			return wrap(ErrVolumeWrongNode, "volume %q is on a different node", name)
+		}
 	}
 
 	var rwCount, roCount int
@@ -495,20 +540,41 @@ func (s *Store) UpdatePersistentVolumeSize(ctx context.Context, userID, name str
 	return s.propose(ctx, cmdUpdatePersistentVolumeSize, commandV1, persistentVolumeSizeArgs{UserID: userID, Name: name, SizeMB: sizeMB}, nil)
 }
 
+// UpdatePersistentVolumeSizeByID records a resize against the disk that was
+// actually resized, not a newer registration with the same name.
+func (s *Store) UpdatePersistentVolumeSizeByID(ctx context.Context, userID, name, id string, sizeMB int) error {
+	return s.propose(ctx, cmdUpdatePersistentVolumeSize, commandV2, routedVolumeSizeArgs{
+		routedVolumeArgs: routedVolumeArgs{UserID: userID, Name: name, ID: id}, SizeMB: sizeMB,
+	}, nil)
+}
+
+type routedVolumeSizeArgs struct {
+	routedVolumeArgs
+	SizeMB int
+}
+
 type persistentVolumeSizeArgs struct {
 	UserID, Name string
 	SizeMB       int
 }
 
 func applyUpdatePersistentVolumeSize(ctx context.Context, tx *sql.Tx, _ CommandHeader, a persistentVolumeSizeArgs) error {
-	res, err := tx.ExecContext(ctx, `UPDATE volumes_v2 SET size_mb = ? WHERE user_id = ? AND name = ?`,
-		a.SizeMB, a.UserID, a.Name)
+	return updatePersistentVolumeSize(ctx, tx, a.UserID, a.Name, "", a.SizeMB)
+}
+
+func applyUpdatePersistentVolumeSizeByID(ctx context.Context, tx *sql.Tx, _ CommandHeader, a routedVolumeSizeArgs) error {
+	return updatePersistentVolumeSize(ctx, tx, a.UserID, a.Name, a.ID, a.SizeMB)
+}
+
+func updatePersistentVolumeSize(ctx context.Context, tx *sql.Tx, userID, name, id string, sizeMB int) error {
+	res, err := tx.ExecContext(ctx, `UPDATE volumes_v2 SET size_mb = ? WHERE user_id = ? AND name = ? AND (? = '' OR id = ?)`,
+		sizeMB, userID, name, id, id)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return wrap(ErrNotFound, "volume %q not found", a.Name)
+		return wrap(ErrNotFound, "volume %q not found", name)
 	}
 	return nil
 }

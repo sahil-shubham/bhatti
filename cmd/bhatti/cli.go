@@ -546,8 +546,8 @@ func baseTransport() http.RoundTripper {
 	return http.DefaultTransport
 }
 
-// httpClient retries rate-limited requests (see retryPolicy). The retry layer
-// wraps the timing one so --timing reports only the attempt that answered.
+// The rate-limit and cluster retry layer wraps the timing transport so
+// --timing reports only the attempt that answered.
 func httpClient() *http.Client {
 	var tr http.RoundTripper = baseTransport()
 	if currentTiming != nil {

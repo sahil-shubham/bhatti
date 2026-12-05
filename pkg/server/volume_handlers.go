@@ -60,6 +60,9 @@ func (s *Server) lockVolumeAttachments(userID, name string) func() {
 func (s *Server) attachPersistentVolume(ctx context.Context, userID, name, sandboxID, mount string, readOnly bool) error {
 	unlock := s.lockVolumeAttachments(userID, name)
 	defer unlock()
+	if placementFrom(ctx) != nil {
+		return s.store.AttachPlacedVolume(ctx, userID, name, sandboxID, mount, readOnly)
+	}
 	return s.store.AttachPersistentVolume(ctx, userID, name, sandboxID, mount, readOnly)
 }
 
@@ -175,7 +178,7 @@ func (s *Server) handleVolumeGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	vol, err := s.store.InspectPersistentVolume(r.Context(), user.ID, name)
+	vol, err := s.lookupVolume(r, user.ID, name, true)
 	if err != nil {
 		errResp(w, 404, "not found")
 		return
@@ -191,12 +194,20 @@ func (s *Server) handleVolumeDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Check for file path before deleting from store
-	vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, name)
+	vol, err := s.lookupVolume(r, user.ID, name, false)
 	if err != nil {
 		errResp(w, 404, err.Error())
 		return
 	}
-	if err := s.store.DeletePersistentVolume(r.Context(), user.ID, name); err != nil {
+	if s.forwarder != nil {
+		err = s.store.DeletePersistentVolumeByID(r.Context(), user.ID, name, vol.ID)
+	} else {
+		err = s.store.DeletePersistentVolume(r.Context(), user.ID, name)
+	}
+	if err != nil {
+		if writeClusterError(w, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, store.ErrVolumeAttached):
 			errResp(w, 409, err.Error())
@@ -244,7 +255,7 @@ func (s *Server) handleVolumeBackupCreate(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, volumeName)
+	vol, err := s.lookupVolume(r, user.ID, volumeName, false)
 	if err != nil {
 		errResp(w, 404, "volume not found")
 		return
@@ -271,7 +282,7 @@ func (s *Server) handleVolumeBackupRestore(w http.ResponseWriter, r *http.Reques
 		errResp(w, 400, "missing backup_id")
 		return
 	}
-	vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, volumeName)
+	vol, err := s.lookupVolume(r, user.ID, volumeName, false)
 	if err != nil {
 		errResp(w, 404, "volume not found")
 		return
@@ -281,7 +292,9 @@ func (s *Server) handleVolumeBackupRestore(w http.ResponseWriter, r *http.Reques
 		errResp(w, 409, "volume is attached to a sandbox — detach before restoring")
 		return
 	}
-	backup, err := s.store.GetVolumeBackup(r.Context(), user.ID, req.BackupID)
+	backup, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.VolumeBackup, error) {
+		return s.store.GetVolumeBackup(ctx, user.ID, req.BackupID)
+	})
 	if err != nil {
 		errResp(w, 404, "backup not found")
 		return
@@ -300,12 +313,15 @@ func (s *Server) handleVolumeBackupRestore(w http.ResponseWriter, r *http.Reques
 // handleVolumeBackupDelete serves DELETE /volumes/{name}/backups/{id}.
 func (s *Server) handleVolumeBackupDelete(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
-	if _, ok := s.requireVolumeBackups(w, r); !ok {
+	volumeName, ok := s.requireVolumeBackups(w, r)
+	if !ok {
 		return
 	}
 	backupID := r.PathValue("id")
-	b, err := s.store.GetVolumeBackup(r.Context(), user.ID, backupID)
-	if err != nil {
+	b, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.VolumeBackup, error) {
+		return s.store.GetVolumeBackup(ctx, user.ID, backupID)
+	})
+	if err != nil || s.forwarder != nil && b.VolumeName != volumeName {
 		errResp(w, 404, "backup not found")
 		return
 	}
@@ -590,7 +606,7 @@ func (s *Server) handleVolumeResize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, name)
+	vol, err := s.lookupVolume(r, user.ID, name, false)
 	if err != nil {
 		errResp(w, 404, "volume not found")
 		return
@@ -617,7 +633,20 @@ func (s *Server) handleVolumeResize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.store.UpdatePersistentVolumeSize(r.Context(), user.ID, name, req.SizeMB)
+	if s.forwarder != nil {
+		if err := s.store.UpdatePersistentVolumeSizeByID(r.Context(), user.ID, name, vol.ID, req.SizeMB); err != nil {
+			switch {
+			case writeClusterError(w, err):
+			case errors.Is(err, store.ErrNotFound):
+				errResp(w, 404, err.Error())
+			default:
+				errRespInternal(w, r, "record resized volume failed", err)
+			}
+			return
+		}
+	} else {
+		s.store.UpdatePersistentVolumeSize(r.Context(), user.ID, name, req.SizeMB)
+	}
 	slog.Info("volume.resized", "name", name, "user", user.Name, "new_size_mb", req.SizeMB)
 	s.RecordEvent(store.Event{
 		Type: "volume.resized", UserID: user.ID,
@@ -645,7 +674,7 @@ func (s *Server) handleVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	src, err := s.store.GetPersistentVolume(r.Context(), user.ID, srcName)
+	src, err := s.lookupVolume(r, user.ID, srcName, false)
 	if err != nil {
 		errResp(w, 404, "source volume not found")
 		return

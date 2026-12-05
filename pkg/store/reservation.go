@@ -17,7 +17,11 @@ type Reservation struct {
 	MaxSandboxes           int
 	MaxVCPUs               float64
 	MaxMemoryMB            int
+	Lease                  time.Duration `json:",omitempty"`
+	SiblingNetwork         bool          `json:",omitempty"`
 }
+
+const cmdExpireReservations = "sandbox.expire_reservations"
 
 type SandboxNameConflict struct {
 	Name, ID string
@@ -41,25 +45,54 @@ func (*SandboxCapacityUnavailable) Error() string { return "node capacity unavai
 // transaction mode). Different requests cannot admit against the same name,
 // quota slot or capacity, and the engine never runs under the write lock.
 func (s *Store) ReserveSandbox(ctx context.Context, r Reservation) error {
+	if r.Lease > 0 {
+		return s.propose(ctx, cmdReserveSandbox, commandV2, r, nil)
+	}
 	return s.propose(ctx, cmdReserveSandbox, commandV1, r, nil)
 }
 
 func applyReserveSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Reservation) error {
+	return reserveSandbox(ctx, tx, r, false)
+}
+
+func applyReservePlacedSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Reservation) error {
+	return reserveSandbox(ctx, tx, r, true)
+}
+
+// CheckSandboxReservation reads name and quota when placement cannot reach
+// reserve apply. Apply remains authoritative for any boot that may proceed.
+func (s *Store) CheckSandboxReservation(ctx context.Context, r Reservation) error {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return checkSandboxReservation(ctx, s.db, r)
+}
+
+func checkSandboxReservation(ctx context.Context, db rowQuerier, r Reservation) error {
 	var id, status string
-	err := tx.QueryRowContext(ctx, `SELECT id, status FROM sandboxes
-		WHERE created_by = ? AND name = ? AND status != 'destroyed'`, r.UserID, r.Name).Scan(&id, &status)
+	err := db.QueryRowContext(ctx, `SELECT id, status FROM sandboxes
+		WHERE created_by = ? AND name = ? AND status NOT IN ('destroyed', 'destroying')`, r.UserID, r.Name).Scan(&id, &status)
 	if err == nil {
 		return &SandboxNameConflict{Name: r.Name, ID: id, Creating: status == "creating"}
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("check sandbox name: %w", err)
 	}
-	count, err := countUserSandboxes(ctx, tx, r.UserID)
+	count, err := countUserSandboxes(ctx, db, r.UserID)
 	if err != nil {
 		return fmt.Errorf("count sandboxes: %w", err)
 	}
 	if count >= r.MaxSandboxes {
 		return &SandboxQuotaExceeded{Count: count, Max: r.MaxSandboxes}
+	}
+	return nil
+}
+
+func reserveSandbox(ctx context.Context, tx *sql.Tx, r Reservation, placed bool) error {
+	if err := checkSandboxReservation(ctx, tx, r); err != nil {
+		return err
+	}
+	if placed {
+		return reserveOnMember(ctx, tx, r)
 	}
 	if r.MaxVCPUs > 0 || r.MaxMemoryMB > 0 {
 		// Paused/warm VMs are still recorded as running: their allocations
@@ -82,7 +115,7 @@ func applyReserveSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Res
 			return &SandboxCapacityUnavailable{}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO sandboxes
+	_, err := tx.ExecContext(ctx, `INSERT INTO sandboxes
 		(id, name, engine_id, status, created_by, created_at, node, cpus, memory_mb)
 		VALUES (?, ?, ?, 'creating', ?, ?, ?, ?, ?)`,
 		r.ID, r.Name, r.EngineID, r.UserID, now(ctx), r.Node, r.CPUs, r.MemoryMB)
@@ -90,6 +123,52 @@ func applyReserveSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Res
 		return classify(err)
 	}
 	return nil
+}
+
+func reserveOnMember(ctx context.Context, tx *sql.Tx, r Reservation) error {
+	var vcpuBudget, memoryBudget int
+	err := tx.QueryRowContext(ctx, `SELECT vcpu_budget, memory_budget_mb FROM members
+		WHERE name = ? AND role = 'member' AND threads > 0 AND NOT cordoned AND NOT down`,
+		r.Node).Scan(&vcpuBudget, &memoryBudget)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &SandboxCapacityUnavailable{}
+	}
+	if err != nil {
+		return err
+	}
+	owner := `node = ? OR (node = '' AND ? = ` + originalMemberSQL + `)`
+	var used NodeLoad
+	if err := tx.QueryRowContext(ctx, `SELECT `+nodeAllocationSQL+` FROM sandboxes
+		WHERE (`+owner+`) AND `+nodeActiveSQL, r.Node, r.Node).Scan(&used.VCPUs, &used.MemoryMB); err != nil {
+		return fmt.Errorf("count node capacity: %w", err)
+	}
+	if !used.fits(r.CPUs, r.MemoryMB, vcpuBudget, memoryBudget) {
+		return &SandboxCapacityUnavailable{}
+	}
+
+	policy := ""
+	if r.SiblingNetwork {
+		// In-flight boots must participate or concurrent first requests can
+		// establish the same user's sibling network on different members.
+		var other bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes
+			WHERE created_by = ? AND NOT (`+owner+`) AND `+siblingSandboxSQL+`)`,
+			r.UserID, r.Node, r.Node).Scan(&other)
+		if err != nil {
+			return err
+		}
+		if other {
+			return &SandboxCapacityUnavailable{}
+		}
+		policy = `{"siblings":"allow"}`
+	}
+
+	_, err = tx.ExecContext(ctx, `INSERT INTO sandboxes
+		(id, name, engine_id, status, created_by, created_at, node, cpus, memory_mb, lease_expires, net_policy)
+		VALUES (?, ?, ?, 'creating', ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.Name, r.EngineID, r.UserID, now(ctx), r.Node, r.CPUs, r.MemoryMB,
+		now(ctx).Add(r.Lease).Format(joinTokenTime), policy)
+	return classify(err)
 }
 
 // SandboxReservationPending checks the specific reservation a caller lost to.
@@ -156,6 +235,53 @@ func applyReleaseSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, id st
 	for _, table := range [...]string{"volume_attachments", "sandbox_volumes", "secret_grants", "sandbox_cas"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE sandbox_id = ?`, id); err != nil {
 			return fmt.Errorf("release sandbox: delete %s: %w", table, err)
+		}
+	}
+	return nil
+}
+
+const expiredReservationSQL = `status = 'creating'
+	AND (lease_expires <= ? OR node IN (SELECT name FROM members WHERE down))`
+
+// HasExpiredReservations avoids churning the Raft log when no boot needs reaping.
+func (s *Store) HasExpiredReservations(ctx context.Context) (bool, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	db, err := schemaVersion(ctx, s.db, len(migrations))
+	if err != nil || db < placementSchemaVersion {
+		return false, err
+	}
+	var found bool
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes WHERE `+expiredReservationSQL+`)`,
+		now(ctx).Format(joinTokenTime)).Scan(&found)
+	return found, err
+}
+
+func (s *Store) ExpireReservations(ctx context.Context) error {
+	return s.propose(ctx, cmdExpireReservations, commandV1, struct{}{}, nil)
+}
+
+func applyExpireReservations(ctx context.Context, tx *sql.Tx, _ CommandHeader, _ struct{}) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM sandboxes WHERE `+expiredReservationSQL+` ORDER BY id`,
+		now(ctx).Format(joinTokenTime))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var expired []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		expired = append(expired, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range expired {
+		if err := applyReleaseSandbox(ctx, tx, CommandHeader{}, id); err != nil {
+			return err
 		}
 	}
 	return nil

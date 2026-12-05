@@ -86,8 +86,11 @@ func (s *Store) propose(ctx context.Context, typ string, version int, args, ret 
 	if r == nil {
 		defer s.dbMu.RUnlock()
 		value, err := applyLocal(ctx, s.db, hdr, handler, args)
-		if err == nil && ret != nil {
-			handler.assign(ret, value)
+		if err == nil {
+			s.notifyPublicRoutesChanged(typ, args)
+			if ret != nil {
+				handler.assign(ret, value)
+			}
 		}
 		return err
 	}
@@ -150,6 +153,7 @@ var wireSentinels = [...]struct {
 	{"conflict", ErrConflict},
 	{"in_use", ErrInUse},
 	{"volume_attached", ErrVolumeAttached},
+	{"volume_wrong_node", ErrVolumeWrongNode},
 	{"schema_newer", errSchemaNewer},
 }
 

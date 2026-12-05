@@ -203,7 +203,7 @@ func (s *Server) handleUnpublish(w http.ResponseWriter, r *http.Request) {
 	if sb == nil {
 		return
 	}
-	// Look up alias before deleting to invalidate route cache.
+	// Keep the alias for the event; the apply invalidates the route on each replica.
 	rules, _ := s.store.ListPublishRules(r.Context(), sb.ID)
 	if err := s.store.DeletePublishRule(r.Context(), user.ID, sb.ID, port); err != nil {
 		if !writeClusterError(w, err) {
@@ -213,9 +213,6 @@ func (s *Server) handleUnpublish(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, r := range rules {
 		if r.Port == port {
-			if s.publicProxy != nil {
-				s.publicProxy.routeCache.Invalidate(r.Alias)
-			}
 			s.RecordEvent(store.Event{
 				Type: "publish.deleted", UserID: user.ID, SandboxID: sb.ID,
 				Meta: map[string]any{"sandbox": sb.Name, "port": port, "alias": r.Alias},

@@ -256,7 +256,7 @@ func listClusterCmd(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tROLE\tADDRESS\tRAFT\tLEADER\tAPPLIED\tLAG\tLAST CONTACT\tVERSION\tCORDONED")
+	fmt.Fprintln(w, "NAME\tROLE\tADDRESS\tRAFT\tLEADER\tAPPLIED\tLAG\tLAST CONTACT\tVERSION\tCORDONED\tDOWN\tPUBLIC FENCED")
 	for _, m := range members {
 		lastContact := "-"
 		if !m.LastContact.IsZero() {
@@ -266,8 +266,12 @@ func listClusterCmd(cmd *cobra.Command, _ []string) error {
 		if suffrage == "nonvoter" {
 			suffrage = "non-voter"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\t%s\t%t\n", m.Name, m.Role, m.Address, suffrage,
-			m.Leader, clusterIndexText(m.AppliedIndex), clusterIndexText(m.Lag), lastContact, m.Version, m.Cordoned)
+		fenced := "-"
+		if m.PublicFenced != nil {
+			fenced = strconv.FormatBool(*m.PublicFenced)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\t%s\t%t\t%t\t%s\n", m.Name, m.Role, m.Address, suffrage,
+			m.Leader, clusterIndexText(m.AppliedIndex), clusterIndexText(m.Lag), lastContact, m.Version, m.Cordoned, m.Down, fenced)
 	}
 	return w.Flush()
 }

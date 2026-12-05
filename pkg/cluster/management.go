@@ -49,9 +49,10 @@ func pendingWitnesses(state NodeState, members []store.Member) int {
 }
 
 type peerProgress struct {
-	index   uint64
-	contact time.Time
-	ok      bool
+	index        uint64
+	contact      time.Time
+	ok           bool
+	publicFenced *bool
 }
 
 func (n *Node) probePeer(ctx context.Context, peer ServerState) peerProgress {
@@ -61,7 +62,7 @@ func (n *Node) probePeer(ctx context.Context, peer ServerState) peerProgress {
 	if err != nil {
 		return peerProgress{contact: peer.LastContact}
 	}
-	return peerProgress{index: res.Index, contact: time.Now(), ok: true}
+	return peerProgress{index: res.Index, contact: time.Now(), ok: true, publicFenced: res.PublicFenced}
 }
 
 // RunAutopromotion runs on every replica so a newly elected leader can pick
@@ -149,6 +150,7 @@ type MemberStatus struct {
 	AppliedIndex *uint64   `json:"applied_index"`
 	Lag          *uint64   `json:"lag"`
 	LastContact  time.Time `json:"last_contact,omitzero"`
+	PublicFenced *bool     `json:"public_fenced,omitempty"`
 }
 
 // MemberStatuses combines the local Raft view with authenticated, bounded
@@ -165,6 +167,10 @@ func (n *Node) MemberStatuses(ctx context.Context, st *store.Store) ([]MemberSta
 	for i, peer := range state.Servers {
 		if peer.Name == state.Name {
 			progress[i] = peerProgress{index: state.AppliedIndex, contact: time.Now(), ok: true}
+			if n.role == memberRole {
+				fenced := n.health.publicFenced.Load()
+				progress[i].publicFenced = &fenced
+			}
 		} else {
 			probes.Go(func() { progress[i] = n.probePeer(ctx, peer) })
 		}
@@ -188,6 +194,7 @@ func (n *Node) MemberStatuses(ctx context.Context, st *store.Store) ([]MemberSta
 		status := MemberStatus{
 			Member: m, Suffrage: peer.Suffrage, Leader: peer.Name == state.Leader, LastContact: progress[i].contact,
 		}
+		status.PublicFenced = progress[i].publicFenced
 		if progress[i].ok {
 			status.AppliedIndex = &progress[i].index
 			if leader.ok {
