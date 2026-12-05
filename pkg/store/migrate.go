@@ -36,6 +36,7 @@ var migrations = []migration{
 	{"events cursor index", migrateEventsCursorIndex},
 	{"sandbox events owned", migrateSandboxEventOwners},
 	{"node ownership", migrateNodeOwnership},
+	{"cluster membership and join tokens", migrateClusterMembership},
 }
 
 // errSchemaNewer marks a database that a newer build has migrated past the
@@ -47,6 +48,13 @@ func (s *Store) SchemaVersion() int { return len(migrations) }
 
 // SchemaVersions reports the replica's current version and the build's limit.
 func (s *Store) SchemaVersions(ctx context.Context) (db, build int, err error) {
+	return s.PendingMigrations(ctx)
+}
+
+// PendingMigrations reports the installed application schema and the build's
+// maximum version. In cluster mode the next step must be proposed, not run
+// as part of opening the database.
+func (s *Store) PendingMigrations(ctx context.Context) (db, build int, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	build = s.SchemaVersion()
@@ -675,5 +683,26 @@ func migrateNodeOwnership(ctx context.Context, tx *sql.Tx) error {
 		`ALTER TABLE volumes_v2 ADD COLUMN node TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX idx_sandboxes_node_status ON sandboxes(node, status)`,
 		`CREATE INDEX idx_volumes_v2_node_status ON volumes_v2(node, status)`,
+	})
+}
+
+func migrateClusterMembership(ctx context.Context, tx *sql.Tx) error {
+	return execAll(ctx, tx, []string{
+		`CREATE TABLE members (
+			name TEXT NOT NULL PRIMARY KEY,
+			address TEXT NOT NULL UNIQUE,
+			role TEXT NOT NULL CHECK (role IN ('member', 'witness')),
+			version TEXT NOT NULL,
+			command_versions TEXT NOT NULL,
+			cordoned INTEGER NOT NULL,
+			joined_at DATETIME NOT NULL,
+			schema_version INTEGER NOT NULL
+		)`,
+		`CREATE TABLE join_tokens (
+			secret_hash TEXT NOT NULL PRIMARY KEY,
+			role TEXT NOT NULL CHECK (role IN ('member', 'witness')),
+			expires_at TEXT NOT NULL,
+			used_at TEXT
+		)`,
 	})
 }

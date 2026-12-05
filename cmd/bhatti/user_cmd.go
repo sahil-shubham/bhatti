@@ -216,15 +216,6 @@ func (a localAdminTarget) call(ctx context.Context, method, path string, body, r
 	if daemonRunning(a.dataDir) {
 		return unixAdminJSON(ctx, a.socket, method, path, body, result)
 	}
-	dbPath := filepath.Join(a.dataDir, "state.db")
-	if !a.allowCreate {
-		if _, err := os.Stat(dbPath); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("no bhatti daemon or state database in %s; run this command on the bhatti server with sudo", a.dataDir)
-			}
-			return err
-		}
-	}
 
 	// Hold the shared lock across the offline operation to close the race
 	// between the daemon probe above and a concurrent startup.
@@ -236,6 +227,20 @@ func (a localAdminTarget) call(ctx context.Context, method, path string, body, r
 		return fmt.Errorf("lock data directory %s (run this command on the bhatti server with sudo): %w", a.dataDir, err)
 	}
 	defer lock.Close()
+	if exists, err := clusterStateExists(a.dataDir); err != nil {
+		return err
+	} else if exists {
+		return fmt.Errorf("cluster state in %s: offline admin is disabled; start the bhatti daemon and retry", a.dataDir)
+	}
+	dbPath := filepath.Join(a.dataDir, "state.db")
+	if !a.allowCreate {
+		if _, err := os.Stat(dbPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("no bhatti daemon or state database in %s; run this command on the bhatti server with sudo", a.dataDir)
+			}
+			return err
+		}
+	}
 	st, err := store.New(ctx, dbPath)
 	if err != nil {
 		return fmt.Errorf("open store %s: %w", dbPath, err)

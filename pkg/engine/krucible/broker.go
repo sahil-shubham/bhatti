@@ -6,18 +6,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/sahil-shubham/bhatti/pkg/engine"
 )
 
 // Credential substitution: each owner's netd asks the daemon's credential
 // broker for leaf certificates and secret values over a unix socket in the
-// netd's own directory. netd drops to netdUID:netdGID once its sockets are
-// open, so the socket (and the path to it) must be reachable by that identity
-// and nobody else that matters: the socket is owned by netdUID, mode 0600; the
-// netd directory is 0711 (search only — the owner's confined helpers reach the
-// net socket in it too, and every entry keeps its own mode); the socket
-// directory is 0711 (search only — its other children are 0700).
+// netd's own directory. Once netd drops privileges, its uid (and no other
+// instance's) can open the mode-0600 socket. The netd directory is search-only
+// so the owner's confined helpers can still reach the net socket.
 
 const (
 	netdUID = 65534
@@ -41,7 +39,7 @@ func (e *Engine) SetCredentialBroker(b engine.CredentialBroker) {
 	e.netdMu.Unlock()
 	for _, inst := range insts {
 		inst.mu.Lock()
-		serveBrokerLocked(inst, b)
+		e.serveBrokerLocked(inst, b)
 		inst.mu.Unlock()
 	}
 }
@@ -49,7 +47,7 @@ func (e *Engine) SetCredentialBroker(b engine.CredentialBroker) {
 // serveBrokerLocked opens inst's broker socket, if it isn't open, and hands
 // it to b. Caller holds inst.mu. A failure leaves the netd without credential
 // substitution (its connections are spliced untouched), never without network.
-func serveBrokerLocked(inst *netdInstance, b engine.CredentialBroker) {
+func (e *Engine) serveBrokerLocked(inst *netdInstance, b engine.CredentialBroker) {
 	if b == nil || inst.brokerLn != nil {
 		return
 	}
@@ -64,7 +62,7 @@ func serveBrokerLocked(inst *netdInstance, b engine.CredentialBroker) {
 		slog.Warn("krucible.broker_socket", "owner", inst.owner, "path", path, "error", err)
 		return
 	}
-	if err := shareWithNetd(inst.dir, path); err != nil {
+	if err := e.shareWithNetd(inst.dir, path); err != nil {
 		ln.Close()
 		slog.Warn("krucible.broker_socket", "owner", inst.owner, "path", path, "error", err)
 		return
@@ -75,14 +73,14 @@ func serveBrokerLocked(inst *netdInstance, b engine.CredentialBroker) {
 
 // shareWithNetd lets the confined netd (and only it) reach the broker socket.
 // A daemon that isn't root runs netd as itself, which needs nothing.
-func shareWithNetd(dir, sock string) error {
+func (e *Engine) shareWithNetd(dir, sock string) error {
 	if os.Geteuid() != 0 {
 		return nil
 	}
 	if err := os.Chmod(dir, 0o711); err != nil {
 		return err
 	}
-	if err := os.Chown(sock, netdUID, netdGID); err != nil {
+	if err := os.Chown(sock, int(e.ids.netdUID()), int(e.ids.netdGID())); err != nil {
 		return err
 	}
 	return os.Chmod(sock, 0o600)
@@ -92,7 +90,7 @@ func shareWithNetd(dir, sock string) error {
 // confined netd can reach its broker socket below it, and each confined
 // bhatti-vmm its own socket dir. Its other children are 0700, so this opens
 // nothing else.
-func shareSocketDir(dir string) {
+func shareSocketDir(dir string, gid uint32) {
 	if os.Geteuid() != 0 {
 		return
 	}
@@ -104,7 +102,10 @@ func shareSocketDir(dir string) {
 	// krucible_socket_dir under a 0700 dir) silently disables substitution.
 	for d := filepath.Dir(dir); ; d = filepath.Dir(d) {
 		if fi, err := os.Stat(d); err == nil && fi.Mode().Perm()&0o001 == 0 {
-			slog.Warn("krucible.socket_dir", "dir", d, "error", "not traversable by netd; credential substitution can't reach the broker")
+			// Named netds can traverse the instance's shared VMM group.
+			if gid == netdGID || fi.Sys().(*syscall.Stat_t).Gid != gid || fi.Mode().Perm()&0o010 == 0 {
+				slog.Warn("krucible.socket_dir", "dir", d, "error", "not traversable by netd; credential substitution can't reach the broker")
+			}
 		}
 		if d == filepath.Dir(d) {
 			return

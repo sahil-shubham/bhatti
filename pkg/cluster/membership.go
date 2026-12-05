@@ -182,6 +182,10 @@ func (n *Node) yieldLeadership() {
 		_, err := n.runLeader(ctx, rpcRequest{Op: opTransfer})
 		cancel()
 		if n.raft.State() != raft.Leader || n.ctx.Err() != nil {
+			if err == nil {
+				_, to := n.raft.LeaderWithID()
+				slog.Info("cluster.witness_handoff", "node", n.id, "to", string(to))
+			}
 			continue
 		}
 		if err != nil {

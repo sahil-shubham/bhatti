@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
@@ -19,12 +20,13 @@ import (
 type Store struct {
 	// Hold the read side through the last row or transaction, not just
 	// while loading db: restore has to close the old pool before renaming.
-	dbMu       sync.RWMutex
-	db         *sql.DB
-	closed     bool
-	path       string
-	replicator Replicator
-	proposer   string
+	dbMu        sync.RWMutex
+	db          *sql.DB
+	closed      bool
+	path        string
+	replicator  Replicator
+	proposer    string
+	commandGate atomic.Pointer[func(string, int) error]
 }
 
 // New opens (or creates) the SQLite database and brings its schema up to date
@@ -35,8 +37,13 @@ func New(ctx context.Context, dbPath string) (*Store, error) {
 }
 
 // OpenReplica opens a clustered store without running schema migrations.
-// A joining replica can receive a snapshot or apply migrations through Raft.
 func OpenReplica(ctx context.Context, dbPath string) (*Store, error) {
+	return OpenClustered(ctx, dbPath)
+}
+
+// OpenClustered opens a replica without running application schema migrations.
+// A joining replica can receive a snapshot or apply migrations through Raft.
+func OpenClustered(ctx context.Context, dbPath string) (*Store, error) {
 	return openStore(ctx, dbPath, migrations, false)
 }
 

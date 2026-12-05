@@ -32,6 +32,7 @@ import (
 // engine spawns the cgo `bhatti-vmm` helper and talks to lohar over sockets.
 type Config struct {
 	DataDir    string // sandboxes live under DataDir/sandboxes/<id>
+	Instance   string // empty keeps legacy system-wide resource names
 	BaseRootfs string // host dir tree (virtiofs root): /init.krun=lohar + mountpoints
 	// BaseImage is a prebuilt ext4 root image (e.g. from oci.PullAndConvert: a
 	// real userland with /init.krun -> lohar). When set with BlockRoot, sandboxes
@@ -40,9 +41,10 @@ type Config struct {
 	BaseImage string
 	VMMBinary string // path to the bhatti-vmm helper (built with `make vmm`)
 	LibDir    string // dir with libkrun/libkrunfw (DYLD_FALLBACK_LIBRARY_PATH / LD_LIBRARY_PATH)
-	// SocketDir holds the per-VM vsock UDS. It must be SHORT: AF_UNIX paths cap
-	// at ~104 bytes (macOS) / 108 (Linux), and macOS $TMPDIR/DataDir can be deep.
-	// Empty defaults to /tmp/bhatti-kr.
+	// SocketDir holds per-VM and gateway sockets. It must be SHORT: AF_UNIX
+	// paths cap at ~104 bytes. A named instance uses DataDir/kr-sock or
+	// suffixes an explicitly configured SocketDir; otherwise the default
+	// is /tmp/bhatti-kr.
 	SocketDir     string
 	DefaultVcpus  uint8
 	DefaultMemMiB uint32
@@ -332,7 +334,7 @@ func (e *Engine) ensureNetd(ownerKey string) (retErr error) {
 		if sockErr == nil && ctlErr == nil {
 			versionErr = gateway.ProbeVersion(inst.ctlSock)
 			if versionErr == nil {
-				serveBrokerLocked(inst, broker)
+				e.serveBrokerLocked(inst, broker)
 				if inst.cmd == nil {
 					e.watchAdoptedNetdLocked(inst)
 					e.adoptNetdScopeLocked(inst, identity)
@@ -373,7 +375,7 @@ func (e *Engine) ensureNetd(ownerKey string) (retErr error) {
 	args := []string{
 		"--net-uds", inst.sock, "--ctl-uds", inst.ctlSock,
 		"--broker-uds", brokerSockPath(inst.dir),
-		"--uid", fmt.Sprint(netdUID), "--gid", fmt.Sprint(netdGID),
+		"--uid", fmt.Sprint(e.ids.netdUID()), "--gid", fmt.Sprint(e.ids.netdGID()),
 		"--gw-ip", netGatewayIPFor(inst.subnetIdx),
 		"--prefix", fmt.Sprintf("%d", netPrefixLen), "--mac", netGatewayMAC,
 	}
@@ -443,7 +445,7 @@ func (e *Engine) ensureNetd(ownerKey string) (retErr error) {
 	inst.watchedPID = inst.pid
 	writeNetdRecord(inst) // persist pid+sock so recovery can re-adopt this netd
 	e.watchNetd(inst, cmd, waitDone, inst.exitDone)
-	serveBrokerLocked(inst, broker)
+	e.serveBrokerLocked(inst, broker)
 	return e.shareNetdSocket(inst)
 }
 
@@ -611,6 +613,7 @@ type Engine struct {
 	confineVMM, dropVMM bool
 	vmmIDs              map[uint32]string // helper uid → sandbox id
 	kvmGID              uint32            // group that may open /dev/kvm; 0 = anyone may
+	ids                 instanceIDs       // per-instance UID/GID range; zero is legacy
 	cg                  *cgroupManager    // places helpers in cgroups; nil places none (cgroup.go)
 	// Node sweeps (nodes.go): at most one runs, and requests that arrive
 	// during it fold into one more.
@@ -696,28 +699,38 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.DefaultMemMiB == 0 {
 		cfg.DefaultMemMiB = 1024
 	}
-	if cfg.SocketDir == "" {
-		cfg.SocketDir = "/tmp/bhatti-kr"
-	}
 	dataDir, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("krucible: resolve data dir: %w", err)
 	}
 	cfg.DataDir = dataDir
+	cfg.SocketDir, err = instanceSocketDir(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("krucible: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "sandboxes"), 0700); err != nil {
 		return nil, fmt.Errorf("krucible: create data dir: %w", err)
+	}
+	ids, err := prepareInstance(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("krucible: prepare instance: %w", err)
 	}
 	if err := os.MkdirAll(cfg.SocketDir, 0700); err != nil {
 		return nil, fmt.Errorf("krucible: create socket dir: %w", err)
 	}
-	shareSocketDir(cfg.SocketDir)
+	if cfg.Instance == "" {
+		shareSocketDir(cfg.SocketDir, netdGID)
+	}
 	caps, err := probeCapabilities(cfg)
 	if err != nil {
 		return nil, err
 	}
-	eng := &Engine{vms: make(map[string]*VM), netds: make(map[string]*netdInstance), cfg: cfg, caps: caps}
+	eng := &Engine{vms: make(map[string]*VM), netds: make(map[string]*netdInstance), cfg: cfg, caps: caps, ids: ids}
 	if err := eng.initConfinement(); err != nil {
 		return nil, err
+	}
+	if cfg.Instance != "" {
+		shareSocketDir(cfg.SocketDir, ids.netdGID())
 	}
 	unlockStorage, err := lockBases(cfg.DataDir, true)
 	if err != nil {
@@ -736,7 +749,7 @@ func New(cfg Config) (*Engine, error) {
 	}
 	// Before recovery, which places the helpers a previous daemon left unplaced.
 	// A bhatti that asked for systemd and can't have it refuses to start here.
-	cg, err := resolveCgroups(cfg.Cgroups, defaultCgroupHost())
+	cg, err := cgroupsFor(cfg.Instance).resolve(cfg.Cgroups, defaultCgroupHost())
 	if err != nil {
 		return nil, err
 	}

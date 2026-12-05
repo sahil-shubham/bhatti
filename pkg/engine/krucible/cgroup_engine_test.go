@@ -220,7 +220,7 @@ func recordRunning(t *testing.T, e *Engine, id string, pid int, scope placedScop
 	rec := readRecord(t, filepath.Join(e.cfg.DataDir, "sandboxes", id))
 	rec.CgroupUnit, rec.CgroupPartial = scope.unit, scope.partial
 	writeRecord(rec)
-	ps, err := vmPlacement((&VM{ID: id}).cgroupOwner(), id)
+	ps, err := e.cg.ns.vmPlacement((&VM{ID: id}).cgroupOwner(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,13 +350,25 @@ func TestRecoverReportsScopesNobodyClaims(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(old) })
 
 	sd := newFakeSystemd()
-	sd.units["bhatti-0123456789ab-feedfacefeedface.scope"] = &fakeUnit{props: map[string]any{"Description": "bhatti sandbox=feedfacefeedface"}, active: "active"}
-	e := recoverFixture(t, sd)
-	if err := e.recover(); err != nil {
-		t.Fatal(err)
+	defaultScope := "bhatti-0123456789ab-feedfacefeedface.scope"
+	namedScope := "bhatti_b-0123456789ab-feedfacefeedface.scope"
+	prefixScope := "bhatti_b:c-0123456789ab-feedfacefeedface.scope"
+	for _, unit := range []string{defaultScope, namedScope, prefixScope} {
+		sd.units[unit] = &fakeUnit{active: "active"}
 	}
-	if !strings.Contains(logs.String(), "krucible.cgroup.orphan_scope") || !strings.Contains(logs.String(), "feedfacefeedface") {
-		t.Fatalf("orphan scope not reported:\n%s", logs.String())
+	for _, tc := range []struct {
+		instance, want string
+	}{{"", defaultScope}, {"b", namedScope}, {"b-c", prefixScope}} {
+		logs.Reset()
+		e := recoverFixture(t, sd)
+		e.cg.ns = cgroupsFor(tc.instance)
+		if err := e.recover(); err != nil {
+			t.Fatal(err)
+		}
+		log := logs.String()
+		if !strings.Contains(log, "unit="+tc.want) || strings.Count(log, "krucible.cgroup.orphan_scope") != 1 {
+			t.Fatalf("instance %q: expected only %s to be reported:\n%s", tc.instance, tc.want, log)
+		}
 	}
 	if len(sd.calls("stop")) != 0 {
 		t.Fatalf("stopped %v", sd.calls("stop"))
@@ -383,7 +395,7 @@ func TestAdoptedGatewayIsPlacedOrChecked(t *testing.T) {
 		if err := e.ensureNetd(inst.owner); err != nil {
 			t.Fatal(err)
 		}
-		ps, _ := netdPlacement(ownerSlug(inst.owner))
+		ps, _ := e.cg.ns.netdPlacement(ownerSlug(inst.owner))
 		if scope, settled, pid := gatewayState(inst); scope != (placedScope{unit: ps.unit, partial: true}) || settled != pid {
 			t.Fatalf("gateway scope %+v (pid %d, settled %d), want it placed and partial", scope, pid, settled)
 		}
@@ -407,7 +419,7 @@ func TestAdoptedGatewayIsPlacedOrChecked(t *testing.T) {
 		e, inst, _ := netdFixture(t, false)
 		e.cg = newTestManager(sd)
 		t.Cleanup(e.cg.close)
-		ps, _ := netdPlacement(ownerSlug(inst.owner))
+		ps, _ := e.cg.ns.netdPlacement(ownerSlug(inst.owner))
 		sd.place(inst.pid, ps)
 		inst.mu.Lock()
 		inst.scope = placedScope{unit: ps.unit} // from netd.json
@@ -450,7 +462,7 @@ func TestSpawnedGatewayIsPlacedBeforeItListens(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.releaseNetd(key, slot) })
-	ps, _ := netdPlacement(ownerSlug(key))
+	ps, _ := e.cg.ns.netdPlacement(ownerSlug(key))
 	sd.onStart = func(name string, _ map[string]any) {
 		if name == ps.unit {
 			time.Sleep(300 * time.Millisecond) // netd would have bound its socket long ago, if it ignored its gate

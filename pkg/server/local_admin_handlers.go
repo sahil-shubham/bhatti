@@ -149,16 +149,18 @@ func (a LocalAdmin) UpdateImageShares(ctx context.Context, req LocalImageShare, 
 }
 
 func (s *Server) handleLocalAdmin(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	uid, ok := ctx.Value(unixPeerUIDKey{}).(uint32)
-	if !viaUnixSocket(r) || !ok || uid != 0 {
+	if !isRootUnix(r) {
 		handleNotFound(w, r)
 		return
 	}
+	ctx := r.Context()
 
 	w.Header().Set("Cache-Control", "no-store")
 	a := LocalAdmin{Store: s.store, RecordEvent: s.RecordEvent}
 	switch r.PathValue("resource") {
+	case "cluster":
+		handleLocalCluster(w, r, s.clusterAdmin)
+		return
 	case "users":
 		switch r.Method {
 		case http.MethodGet:
@@ -203,12 +205,22 @@ func (s *Server) handleLocalAdmin(w http.ResponseWriter, r *http.Request) {
 	handleNotFound(w, r)
 }
 
+func isRootUnix(r *http.Request) bool {
+	uid, ok := r.Context().Value(unixPeerUIDKey{}).(uint32)
+	return viaUnixSocket(r) && ok && uid == 0
+}
+
 func writeLocalAdminResult(w http.ResponseWriter, status int, result any, err error) {
+	if writeClusterError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		errResp(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrInUse):
 		errResp(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrInvalidClusterConfig):
+		errResp(w, http.StatusBadRequest, err.Error())
 	case err != nil:
 		errResp(w, http.StatusInternalServerError, err.Error())
 	case status == http.StatusNoContent:

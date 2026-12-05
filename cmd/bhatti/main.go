@@ -71,17 +71,19 @@ func runDaemon() {
 		slog.Error("load config", "error", err)
 		os.Exit(1)
 	}
-	if err := cfg.Cgroups.Validate(); err != nil {
-		slog.Error("invalid cgroups", "error", err)
-		os.Exit(1)
-	}
-	if err := cfg.NormalizeDomains(); err != nil {
-		slog.Error("invalid domain config", "error", err)
-		os.Exit(1)
-	}
-	if err := cfg.Admission.Validate(); err != nil {
-		slog.Error("admission.config_invalid", "error", err)
-		os.Exit(1)
+	if cfg.Cluster == nil || cfg.Cluster.Role != "witness" {
+		if err := cfg.Cgroups.Validate(); err != nil {
+			slog.Error("invalid cgroups", "error", err)
+			os.Exit(1)
+		}
+		if err := cfg.NormalizeDomains(); err != nil {
+			slog.Error("invalid domain config", "error", err)
+			os.Exit(1)
+		}
+		if err := cfg.Admission.Validate(); err != nil {
+			slog.Error("admission.config_invalid", "error", err)
+			os.Exit(1)
+		}
 	}
 	if cfg.ConfigPath != "" {
 		slog.Info("config loaded", "path", cfg.ConfigPath)
@@ -108,21 +110,37 @@ func runDaemon() {
 		os.Exit(1)
 	}
 
-	// Generate SSH keypair
-	keyPath, err := pkg.EnsureKeypair(cfg.DataDir)
-	if err != nil {
-		slog.Error("ensure keypair", "error", err)
-		os.Exit(1)
+	if cfg.Cluster != nil {
+		if err := cfg.Cluster.Normalize(nodeName); err != nil {
+			slog.Error("cluster.config_invalid", "error", err)
+			os.Exit(1)
+		}
 	}
-	slog.Info("SSH key ready", "path", keyPath)
+	witness := cfg.Cluster != nil && cfg.Cluster.Role == "witness"
+	if !witness {
+		keyPath, err := pkg.EnsureKeypair(cfg.DataDir)
+		if err != nil {
+			slog.Error("ensure keypair", "error", err)
+			os.Exit(1)
+		}
+		slog.Info("SSH key ready", "path", keyPath)
+	}
 
-	// Open store
-	st, err := store.New(context.Background(), filepath.Join(cfg.DataDir, "state.db"))
+	ctx := context.Background()
+	st, clusterStack, err := openDaemonStore(ctx, cfg, nodeName)
 	if err != nil {
 		slog.Error("open store", "error", err)
 		os.Exit(1)
 	}
 	defer st.Close()
+	if clusterStack != nil {
+		defer clusterStack.Close()
+	}
+	admin := &localClusterAdmin{cfg: cfg, st: st, name: nodeName, stack: clusterStack}
+	if witness {
+		serveWitness(cfg, admin)
+		return
+	}
 	node, err := store.NewNodeDB(context.Background(), cfg.DataDir)
 	if err != nil {
 		slog.Error("store.node.open_failed", "error", err)
@@ -160,35 +178,18 @@ func runDaemon() {
 	// stopped; srv.RecoverSandboxes below brings the store in line. There are no
 	// host TAP devices to reclaim (netd is userspace).
 
-	// v0.3: Clean stale checkpoint temp dirs left by crashed checkpoints
-	snapshotDir := filepath.Join(cfg.DataDir, "snapshots")
-	if entries, err := os.ReadDir(snapshotDir); err == nil {
-		for _, userDir := range entries {
-			if !userDir.IsDir() {
-				continue
-			}
-			userPath := filepath.Join(snapshotDir, userDir.Name())
-			subEntries, _ := os.ReadDir(userPath)
-			for _, entry := range subEntries {
-				if entry.IsDir() && strings.HasSuffix(entry.Name(), ".tmp") {
-					tmpPath := filepath.Join(userPath, entry.Name())
-					slog.Info("removing stale snapshot temp dir", "path", tmpPath)
-					os.RemoveAll(tmpPath)
-				}
-			}
-		}
+	if clusterStack == nil {
+		cleanupMemberFiles(cfg)
+		registerTierImages(ctx, cfg, st)
 	}
 
-	// After adoption and the temp-dir cleanup above, before serving: nothing
-	// can be naming a base it is about to remove.
-	gcImages(cfg)
-
-	// Register tier rootfs images as system images so --image browser/minimal/docker works.
-	// Uses user_id='' (admin images visible to all users). Idempotent — skips if already exists.
-	registerTierImages(context.Background(), cfg, st)
-
 	// Start server
-	srvOpts := []server.ServerOption{server.WithNodeName(nodeName), server.WithAdmission(cfg.Admission)}
+	srvOpts := []server.ServerOption{
+		server.WithNodeName(nodeName), server.WithAdmission(cfg.Admission), server.WithLocalClusterAdmin(admin),
+	}
+	if clusterStack != nil {
+		srvOpts = append(srvOpts, server.WithClusterBarrier(clusterStack.node.Barrier))
+	}
 
 	// Configure backup backend if S3 is configured
 	if cfg.Backup != nil && cfg.Backup.S3Endpoint != "" {
@@ -229,39 +230,41 @@ func runDaemon() {
 	}
 	srv := server.New(eng, st, cfg.DataDir, srvOpts...)
 
-	// Start observability: event recorder, metrics snapshots, retention
 	srv.StartEventRecorder()
-	// The engine knows its adopted VMs now, so an interrupted boot can be
-	// destroyed before its reservation and volume attachments are released.
-	if err := srv.RecoverSandboxReservations(context.Background()); err != nil {
-		slog.Error("sandbox.reservation.recovery_failed", "error", err)
-		os.Exit(1)
+	reconcile := func(ctx context.Context) error {
+		// The engine already adopted its VMs, so interrupted boots can be
+		// destroyed before their reservations and attachments are released.
+		if err := srv.RecoverSandboxReservations(ctx); err != nil {
+			return fmt.Errorf("recover sandbox reservations: %w", err)
+		}
+		if clusterStack != nil {
+			cleanupMemberFiles(cfg)
+			registerTierImages(ctx, cfg, st)
+		}
+		reconcileNodeStorage(ctx, cfg.DataDir, nodeName, st)
+		srv.RecoverSandboxes(ctx)
+		// Queued engine exits must not race the startup store sync.
+		srv.StartLifecycleEvents()
+		srv.StartRetention(node)
+		if clusterStack == nil {
+			srv.StartCredentialBroker()
+		}
+		if err := srv.StartThermalManager(server.ThermalConfig{}); err != nil {
+			return fmt.Errorf("start thermal manager: %w", err)
+		}
+		if cfg.Backup != nil && len(cfg.Backup.Schedule) > 0 {
+			srv.StartBackupScheduler(cfg.Backup.Schedule)
+		}
+		return nil
 	}
-	reconcileNodeStorage(context.Background(), cfg.DataDir, nodeName, st)
-	// Before the thermal manager's first cycle, and after the recorder.
-	srv.RecoverSandboxes(context.Background())
-	// Register after recovery so queued engine exits cannot race store sync.
-	srv.StartLifecycleEvents()
-	srv.StartRetention(node)
-	// After the recorder: the broker audits every credential use and refusal.
-	srv.StartCredentialBroker()
-
-	// Start thermal manager to transition idle VMs: hot → warm → cold
-	if err := srv.StartThermalManager(server.ThermalConfig{
-		WarmTimeout: 30 * time.Second, // hot → warm after 30s idle
-		ColdTimeout: 30 * time.Minute, // warm → cold after 30min idle
-	}); err != nil {
-		slog.Error("start thermal manager", "error", err)
-		os.Exit(1)
-	}
-
-	// Start metrics snapshots after thermal manager and public proxy are
-	// wired up (so the snapshot goroutine can read proxy counters).
-	// Deferred to after startDomainMode/startPlainMode which sets publicProxy.
-
-	// Start scheduled backup goroutine if configured
-	if cfg.Backup != nil && len(cfg.Backup.Schedule) > 0 {
-		srv.StartBackupScheduler(cfg.Backup.Schedule)
+	if clusterStack == nil {
+		if err := reconcile(ctx); err != nil {
+			slog.Error("daemon.recovery_failed", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		// Adopted guests can use the broker even while the replica catches up.
+		srv.StartCredentialBroker()
 	}
 
 	var servers []*http.Server
@@ -281,29 +284,34 @@ func runDaemon() {
 	sampler := collector.New(collector.Config{Source: statsSource, DataDir: cfg.DataDir})
 	sampler.Start()
 
-	// Record daemon.started event
-	recoveredCount := 0
-	if allSandboxes, err := st.ListNodeSandboxes(context.Background(), nodeName); err == nil {
-		for _, sb := range allSandboxes {
-			if sb.Status == "running" || sb.Status == "stopped" {
-				recoveredCount++
+	finishRecovery := func(ctx context.Context) {
+		recoveredCount := 0
+		if allSandboxes, err := st.ListNodeSandboxes(ctx, nodeName); err == nil {
+			for _, sb := range allSandboxes {
+				if sb.Status == "running" || sb.Status == "stopped" {
+					recoveredCount++
+				}
 			}
 		}
+		srv.RecordEvent(store.Event{
+			Type: "daemon.started",
+			Meta: map[string]any{
+				"version": version, "recovered_vms": recoveredCount, "listen": cfg.Listen,
+			},
+		})
+		srv.StartKeepHotRecovery()
 	}
-	srv.RecordEvent(store.Event{
-		Type: "daemon.started",
-		Meta: map[string]any{
-			"version":       version,
-			"recovered_vms": recoveredCount,
-			"listen":        cfg.Listen,
-		},
-	})
-
-	// Restart keep_hot guests that went down on their own (crash, daemon or
-	// host restart) through the crash-restart scheduler: retried with backoff,
-	// cancelled and joined on shutdown. The stored restart_pending marker picks
-	// them; explicitly stopped ones stay stopped.
-	srv.StartKeepHotRecovery()
+	if clusterStack == nil {
+		finishRecovery(ctx)
+	} else {
+		srv.StartClusterRecovery(func(ctx context.Context) error {
+			if err := reconcile(ctx); err != nil {
+				return err
+			}
+			finishRecovery(ctx)
+			return nil
+		})
+	}
 
 	// Wait for SIGTERM/SIGINT
 	sigCh := make(chan os.Signal, 1)
@@ -378,21 +386,64 @@ func setControlSocketPermissions(sock string, gid int, chown func(string, int, i
 	return nil
 }
 
+func listenControlSocket(sock string) (net.Listener, error) {
+	dir := filepath.Dir(sock)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	// Serialize the check, stale unlink and bind even when two daemons
+	// start on the same stale pathname at once, without leaving a lock file.
+	parent, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	for {
+		err = syscall.Flock(int(parent.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock control socket directory: %w", err)
+	}
+
+	info, err := os.Lstat(sock)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, err
+	case info.Mode()&os.ModeSocket == 0:
+		return nil, fmt.Errorf("control socket path %s is not a socket", sock)
+	default:
+		conn, err := net.DialTimeout("unix", sock, time.Second)
+		switch {
+		case err == nil:
+			_ = conn.Close()
+			return nil, fmt.Errorf("another bhatti daemon is serving %s", sock)
+		case errors.Is(err, syscall.ECONNREFUSED):
+			if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, fmt.Errorf("could not check existing control socket %s: %w", sock, err)
+		}
+	}
+	return net.Listen("unix", sock)
+}
+
 // serveControlSocket serves the full control mux on a unix socket — the local
 // CLI channel, never reachable from a sandbox (unlike a loopback TCP port, which
 // TSI proxies through). Returned so the caller can add it to the shutdown set.
-func serveControlSocket(cfg *pkg.Config, srv *server.Server) *http.Server {
+func serveControlSocket(cfg *pkg.Config, srv http.Handler) *http.Server {
 	sock := cfg.APISocketPath()
-	_ = os.MkdirAll(filepath.Dir(sock), 0700)
-	_ = os.Remove(sock) // clear a stale socket from a prior run
-	ln, err := net.Listen("unix", sock)
+	ln, err := listenControlSocket(sock)
 	if err != nil {
 		slog.Error("control socket listen", "path", sock, "error", err)
 		os.Exit(1)
 	}
 	if err := setControlSocketPermissions(sock, cfg.APISocketGID, os.Chown); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sock)
 		slog.Error("control socket permissions", "path", sock, "gid", cfg.APISocketGID, "error", err)
 		os.Exit(1)
 	}
@@ -536,6 +587,28 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 	servers = append(servers, serveControlSocket(cfg, srv))
 
 	return servers
+}
+
+func cleanupMemberFiles(cfg *pkg.Config) {
+	snapshotDir := filepath.Join(cfg.DataDir, "snapshots")
+	if entries, err := os.ReadDir(snapshotDir); err == nil {
+		for _, userDir := range entries {
+			if !userDir.IsDir() {
+				continue
+			}
+			userPath := filepath.Join(snapshotDir, userDir.Name())
+			subEntries, _ := os.ReadDir(userPath)
+			for _, entry := range subEntries {
+				if entry.IsDir() && strings.HasSuffix(entry.Name(), ".tmp") {
+					tmpPath := filepath.Join(userPath, entry.Name())
+					slog.Info("removing stale snapshot temp dir", "path", tmpPath)
+					os.RemoveAll(tmpPath)
+				}
+			}
+		}
+	}
+	// Adopted helpers now pin the bases they still need.
+	gcImages(cfg)
 }
 
 func reconcileNodeStorage(ctx context.Context, dataDir, nodeName string, st *store.Store) {

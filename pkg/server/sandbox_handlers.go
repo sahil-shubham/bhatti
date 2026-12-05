@@ -538,6 +538,9 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 				}
 				createErr := s.store.CreatePersistentVolume(r.Context(), storeVol)
 				if createErr != nil {
+					if writeClusterError(w, createErr) {
+						return
+					}
 					// UNIQUE violation — another request won the race
 					time.Sleep(500 * time.Millisecond)
 					existing, err = s.store.GetPersistentVolume(r.Context(), user.ID, vol.Name)
@@ -596,7 +599,9 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if err := s.attachPersistentVolume(r.Context(), user.ID, vol.Name, sbID, vol.Mount, vol.ReadOnly); err != nil {
-				errResp(w, 409, err.Error())
+				if !writeClusterError(w, err) {
+					errResp(w, 409, err.Error())
+				}
 				return
 			}
 

@@ -71,7 +71,9 @@ func (s *Server) handleTemplateGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTemplateDelete(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteTemplate(r.Context(), r.PathValue("id")); err != nil {
-		errResp(w, 404, err.Error())
+		if !writeClusterError(w, err) {
+			errResp(w, 404, err.Error())
+		}
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "deleted"})
@@ -140,7 +142,9 @@ func (s *Server) handleSecretDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.DeleteSecret(r.Context(), user.ID, name); err != nil {
-		errResp(w, 404, err.Error())
+		if !writeClusterError(w, err) {
+			errResp(w, 404, err.Error())
+		}
 		return
 	}
 	// A deleted secret takes its grants with it: re-creating the name later
@@ -886,6 +890,9 @@ func (s *Server) handleSandboxSaveImage(w http.ResponseWriter, r *http.Request) 
 // destroy sandboxes, pick another name), distinct from an unavailable
 // capability probe or a broken engine.
 func errRespInternal(w http.ResponseWriter, r *http.Request, logMsg string, err error) {
+	if writeClusterError(w, err) {
+		return
+	}
 	if errors.Is(err, engine.ErrGuestAgentOutdated) || errors.Is(err, engine.ErrNetworkFull) || errors.Is(err, engine.ErrSnapshotExists) {
 		errResp(w, 409, err.Error())
 		return

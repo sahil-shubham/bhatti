@@ -35,6 +35,9 @@ import (
 // its name, which is why a slice is never given a Slice=. The owner today is
 // the sandbox's user; a principal can take its place without changing the shape.
 //
+// Named instances use a distinct top-level slice, bhatti_<instance>.slice,
+// so the legacy scope glob cannot mistake their helpers for orphans.
+//
 // Nothing is limited: no memory, I/O or CPU ceiling, and no quota. Accounting is
 // on for everything, and the placement itself is what fixes the daemon's CPU
 // share. Until now every helper was a child of bhatti.service, so each vCPU
@@ -61,9 +64,6 @@ const (
 )
 
 const (
-	cgroupPrefix = "bhatti"
-	topSlice     = cgroupPrefix + ".slice"
-
 	// placementTimeout bounds one placement from the D-Bus call to seeing the
 	// pid in its scope. The spike measured 2.5 ms (p50) alone and under 120 ms
 	// with 50 placements at once.
@@ -75,6 +75,33 @@ const (
 	// before the reference on it is dropped regardless.
 	finalWait = 3 * time.Second
 )
+
+type cgroupNamespace string
+
+const defaultCgroupNamespace cgroupNamespace = ""
+
+func cgroupsFor(instance string) cgroupNamespace {
+	if instance == "" {
+		return defaultCgroupNamespace
+	}
+	// ':' is valid in a systemd unit and absent from entity names, so this
+	// preserves the name without adding a '-' (a new slice ancestor).
+	return cgroupNamespace("bhatti_" + strings.ReplaceAll(instance, "-", ":"))
+}
+
+func (n cgroupNamespace) prefix() string {
+	if n == defaultCgroupNamespace {
+		return "bhatti"
+	}
+	return string(n)
+}
+
+func (n cgroupNamespace) slice(owner string) string {
+	if owner == "" {
+		return n.prefix() + ".slice"
+	}
+	return n.prefix() + "-" + owner + ".slice"
+}
 
 // ownerSlug is how an owner appears in unit names and in netd's directory: 12
 // hex digits of the sha256 of its key.
@@ -100,6 +127,7 @@ func unitPart(what, s string) error {
 
 // placementSpec says where a helper belongs and how it is to be described.
 type placementSpec struct {
+	ns     cgroupNamespace
 	owner  string // ownerSlug of the owner
 	unit   string // the scope's name
 	desc   string
@@ -110,14 +138,16 @@ type placementSpec struct {
 	log   []any // slog attributes naming what is placed
 }
 
-func (ps placementSpec) slice() string { return cgroupPrefix + "-" + ps.owner + ".slice" }
+func (ps placementSpec) slice() string { return ps.ns.slice(ps.owner) }
 
 // path is where the scope's cgroup sits below the manager's own root, which is
 // "/" on a host and deeper in a container with its own systemd.
-func (ps placementSpec) path() string { return "/" + topSlice + "/" + ps.slice() + "/" + ps.unit }
+func (ps placementSpec) path() string {
+	return "/" + ps.ns.slice("") + "/" + ps.slice() + "/" + ps.unit
+}
 
 // vmPlacement places a sandbox's VM helper in <owner>/<id>'s scope.
-func vmPlacement(owner, id string) (placementSpec, error) {
+func (n cgroupNamespace) vmPlacement(owner, id string) (placementSpec, error) {
 	if err := unitPart("owner", owner); err != nil {
 		return placementSpec{}, err
 	}
@@ -125,8 +155,9 @@ func vmPlacement(owner, id string) (placementSpec, error) {
 		return placementSpec{}, err
 	}
 	return placementSpec{
+		ns:    n,
 		owner: owner,
-		unit:  cgroupPrefix + "-" + owner + "-" + id + ".scope",
+		unit:  n.prefix() + "-" + owner + "-" + id + ".scope",
 		desc:  "bhatti sandbox=" + id + " owner=" + owner,
 		log:   []any{"sandbox", id, "owner", owner},
 	}, nil
@@ -134,13 +165,14 @@ func vmPlacement(owner, id string) (placementSpec, error) {
 
 // netdPlacement places an owner's gateway in its own scope, outweighing the
 // owner's VMs.
-func netdPlacement(owner string) (placementSpec, error) {
+func (n cgroupNamespace) netdPlacement(owner string) (placementSpec, error) {
 	if err := unitPart("owner", owner); err != nil {
 		return placementSpec{}, err
 	}
 	return placementSpec{
+		ns:     n,
 		owner:  owner,
-		unit:   cgroupPrefix + "-" + owner + "-netd.scope",
+		unit:   n.prefix() + "-" + owner + "-netd.scope",
 		desc:   "bhatti netd owner=" + owner,
 		weight: cpuWeightNetd,
 		log:    []any{"netd_owner", owner},
@@ -239,6 +271,7 @@ type cgroupHost struct {
 // cgroupManager places helpers. A nil manager, or one not in systemd mode, places
 // nothing and leaves helpers exactly as they were started.
 type cgroupManager struct {
+	ns        cgroupNamespace
 	mode      string // engine.CgroupSystemd, CgroupNone or CgroupProcess
 	requested string // the configured value
 	reason    string // why an automatic choice isn't systemd
@@ -266,16 +299,16 @@ func (m *cgroupManager) status() engine.CgroupStatus {
 	return engine.CgroupStatus{Mode: m.mode, Requested: m.requested, Reason: m.reason}
 }
 
-// resolveCgroups settles how helpers are placed. systemd is required where it
+// resolve settles how helpers are placed. systemd is required where it
 // is asked for by name and used where it works when left to "auto": PID 1 is
 // systemd, cgroup v2 is mounted, and the system bus answers a request to create
 // bhatti's top slice, which also proves bhatti may start transient units at all.
-func resolveCgroups(requested string, host cgroupHost) (*cgroupManager, error) {
+func (n cgroupNamespace) resolve(requested string, host cgroupHost) (*cgroupManager, error) {
 	req := requested
 	if req == "" {
 		req = "auto"
 	}
-	m := &cgroupManager{requested: req, procCg: host.procCg}
+	m := &cgroupManager{ns: n, requested: req, procCg: host.procCg}
 	switch req {
 	case "none":
 		m.mode = engine.CgroupNone
@@ -345,18 +378,18 @@ func (h cgroupHost) connect() (systemdAPI, error) {
 	return sd, nil
 }
 
-// ensureSlices makes sure bhatti.slice and, for an owner, its slice exist. They
+// ensureSlices readies this daemon's top slice and, for an owner, its slice. They
 // are started on demand, top first, once per daemon: a failed placement forgets
 // what was ensured, so an operator who stopped a slice can't take the next one
 // by surprise. An existing slice is as good as a new one.
 func (m *cgroupManager) ensureSlices(ctx context.Context, owner string) error {
-	if err := m.ensureSlice(ctx, topSlice, "bhatti sandboxes", cpuWeightTop); err != nil {
+	if err := m.ensureSlice(ctx, m.ns.slice(""), "bhatti sandboxes", cpuWeightTop); err != nil {
 		return err
 	}
 	if owner == "" {
 		return nil
 	}
-	return m.ensureSlice(ctx, cgroupPrefix+"-"+owner+".slice", "bhatti sandboxes of owner "+owner, 0)
+	return m.ensureSlice(ctx, m.ns.slice(owner), "bhatti sandboxes of owner "+owner, 0)
 }
 
 func (m *cgroupManager) ensureSlice(ctx context.Context, name, desc string, weight uint64) error {
@@ -817,15 +850,14 @@ func (m *cgroupManager) adopt(ctx context.Context, pid int, ps placementSpec, re
 	return placedScope{unit: ps.unit, partial: true}, nil
 }
 
-// listScopes names the scopes systemd has for bhatti, for the report of any no
-// recovered helper claims.
+// listScopes names this instance's scopes, to report any that no helper claims.
 func (m *cgroupManager) listScopes(ctx context.Context) ([]unitStatus, error) {
 	if !m.placing() {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
-	return m.sd.Units(ctx, cgroupPrefix+"-*.scope")
+	return m.sd.Units(ctx, m.ns.prefix()+"-*.scope")
 }
 
 // close ends the watchers and drops the connection to systemd, which drops the
@@ -871,7 +903,7 @@ func (e *Engine) placementFor(vm *VM) (placementSpec, error) {
 	if !e.cg.placing() {
 		return placementSpec{}, nil
 	}
-	ps, err := vmPlacement(vm.cgroupOwner(), vm.ID)
+	ps, err := e.cg.ns.vmPlacement(vm.cgroupOwner(), vm.ID)
 	if err != nil {
 		return ps, err
 	}
@@ -885,7 +917,7 @@ func (e *Engine) netdPlacementFor(inst *netdInstance) (placementSpec, error) {
 	if !e.cg.placing() {
 		return placementSpec{}, nil
 	}
-	ps, err := netdPlacement(ownerSlug(inst.owner))
+	ps, err := e.cg.ns.netdPlacement(ownerSlug(inst.owner))
 	if err != nil {
 		return ps, err
 	}
@@ -967,7 +999,7 @@ func (e *Engine) adoptNetdScopeLocked(inst *netdInstance, identity func(int) boo
 	slog.Error("krucible.cgroup.adopt_failed", "netd_owner", inst.owner, "pid", inst.pid, "error", err)
 }
 
-// reportOrphanScopes names the scopes systemd holds for bhatti that no recovered
+// reportOrphanScopes names the scopes of this instance that no recovered
 // sandbox or gateway claims. A stray helper of a sandbox recorded stopped is
 // gone by now (killStrays); what remains is left alone: it may be a helper
 // whose record was lost, and stopping it would kill a guest.

@@ -61,7 +61,7 @@ func TestNodeGroupReservationsSurviveRestartAndLastVM(t *testing.T) {
 	if other := requireNodeGID(t, restarted, &VM{ID: "other", UserID: "owner-b"}); other == gid {
 		t.Fatal("a retained owner's node group was reused")
 	}
-	r, err := readNodeGroups(e.cfg.DataDir)
+	r, err := e.readNodeGroups()
 	if err != nil || len(r.Groups) != 2 {
 		t.Fatalf("durable reservations: %+v, %v", r, err)
 	}
@@ -234,7 +234,7 @@ func TestNodeGroupReservationsSerializeAcrossProcesses(t *testing.T) {
 		}
 		seen[gid] = true
 	}
-	r, err := readNodeGroups(e.cfg.DataDir)
+	r, err := e.readNodeGroups()
 	if err != nil || len(r.Groups) != count {
 		t.Fatalf("lost a cross-process reservation: %+v, %v", r, err)
 	}

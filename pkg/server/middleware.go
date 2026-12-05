@@ -268,6 +268,11 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 
 // dispatch hands the request to the route that matched it.
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	if s.blockClusterStartupWrite(r) {
+		w.Header().Set("Retry-After", "1")
+		errRespCode(w, http.StatusServiceUnavailable, codeClusterUnavailable, "cluster startup recovery is not complete")
+		return
+	}
 	if r.Pattern == "" {
 		w = &routeErrorWriter{ResponseWriter: w}
 	}

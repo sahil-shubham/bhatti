@@ -172,7 +172,9 @@ func (s *Server) handleShellTokenCreate(w http.ResponseWriter, r *http.Request) 
 	token := randomHex(32)
 	hash := sha256Hex(token)
 	if err := s.store.SetShellToken(r.Context(), sb.ID, hash); err != nil {
-		errResp(w, 500, "failed to set shell token")
+		if !writeClusterError(w, err) {
+			errResp(w, 500, "failed to set shell token")
+		}
 		return
 	}
 	url := fmt.Sprintf("https://%s/_shell/%s#token=%s", s.domainFor(r).APIHost, sb.ID, token)
@@ -191,7 +193,9 @@ func (s *Server) handleShellTokenRevoke(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := s.store.ClearShellToken(r.Context(), sb.ID); err != nil {
-		errResp(w, 500, "failed to revoke shell token")
+		if !writeClusterError(w, err) {
+			errResp(w, 500, "failed to revoke shell token")
+		}
 		return
 	}
 	s.shellSessions.DisconnectAll(sb.ID)

@@ -123,7 +123,9 @@ func (f *fakeSystemd) StartTransientUnit(ctx context.Context, name string, props
 	}
 	f.units[name] = u
 	if pids, ok := pm["PIDs"].([]uint32); ok && len(pids) == 1 && f.moveAfter >= 0 {
-		pid, where := int(pids[0]), f.root+"/"+topSlice+"/"+pm["Slice"].(string)+"/"+name
+		slice := pm["Slice"].(string)
+		parent, _, _ := strings.Cut(slice, "-")
+		pid, where := int(pids[0]), f.root+"/"+parent+".slice/"+slice+"/"+name
 		move := func() {
 			f.mu.Lock()
 			f.cg[pid] = where
@@ -313,7 +315,7 @@ const (
 
 func testVM(t *testing.T) placementSpec {
 	t.Helper()
-	ps, err := vmPlacement(testOwner, testID)
+	ps, err := defaultCgroupNamespace.vmPlacement(testOwner, testID)
 	if err != nil {
 		t.Fatal(err)
 	}

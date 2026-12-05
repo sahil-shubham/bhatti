@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -32,6 +33,7 @@ type Config struct {
 
 	NodeName  string          `yaml:"node_name,omitempty"`
 	Admission AdmissionConfig `yaml:"admission,omitempty"`
+	Cluster   *ClusterConfig  `yaml:"cluster,omitempty"`
 
 	// MountRoots permits live --mount sources only beneath these host directories.
 	// Empty disables live mounts. Roots must not expose bhatti's data or config directory.
@@ -66,6 +68,10 @@ type Config struct {
 	// "none" disables placement.
 	Cgroups CgroupsMode `yaml:"cgroups,omitempty"`
 
+	// Instance separates this daemon's host resources from another daemon's.
+	// Leave it unset to adopt a legacy daemon's helpers unchanged.
+	Instance string `yaml:"instance,omitempty"`
+
 	// Krucible-specific (libkrun engine; macOS + Linux)
 	KrucibleVMM         string `yaml:"krucible_vmm"`          // path to the bhatti-vmm helper (default: next to binary / PATH)
 	KrucibleRootfs      string `yaml:"krucible_rootfs"`       // base rootfs dir (with /init.krun=lohar) the block-root base image is built from when krucible_base_image is unset
@@ -73,12 +79,70 @@ type Config struct {
 	KrucibleBlockRoot   bool   `yaml:"krucible_block_root"`   // boot from a CoW ext4 block image (required for the cold tier); implied when KrucibleBaseImage is set
 	KrucibleLibDir      string `yaml:"krucible_libdir"`       // dir with libkrun, put on bhatti-vmm's library path (release bundles find it via rpath)
 	KrucibleKernelImage string `yaml:"krucible_kernel_image"` // lean external kernel (required). Empty = autodetect dist/kernel/*-lean-*
-	KrucibleSocketDir   string `yaml:"krucible_socket_dir"`   // short dir for vsock UDS (default: /tmp/bhatti-kr)
+	KrucibleSocketDir   string `yaml:"krucible_socket_dir"`   // short dir for vsock UDS; named instances suffix an explicit path
 	KrucibleNetBackend  *bool  `yaml:"krucible_net_backend"`  // obsolete: the bhatti-netd gateway is the only guest network; `false` is rejected at startup
 	KrucibleNetd        string `yaml:"krucible_netd"`         // path to the bhatti-netd gateway helper (default: next to binary / PATH)
 
 	// Backup to S3-compatible storage
 	Backup *BackupConfig `yaml:"backup,omitempty"`
+}
+
+const ClusterPort = "7443"
+
+type ClusterConfig struct {
+	Listen    string `json:"listen" yaml:"listen"`
+	Advertise string `json:"advertise" yaml:"advertise"`
+	Role      string `json:"role" yaml:"role"`
+	MaxVoters int    `json:"max_voters" yaml:"max_voters"`
+}
+
+func (c *ClusterConfig) Normalize(nodeName string) error {
+	if c.Role == "" {
+		c.Role = "member"
+	}
+	if c.Role != "member" && c.Role != "witness" {
+		return fmt.Errorf("cluster role must be member or witness, got %q", c.Role)
+	}
+	if c.MaxVoters == 0 {
+		c.MaxVoters = 3
+	}
+	if c.MaxVoters != 3 && c.MaxVoters != 5 {
+		return fmt.Errorf("cluster max_voters must be 3 or 5")
+	}
+	if c.Listen == "" {
+		port := ClusterPort
+		if c.Advertise != "" {
+			_, p, err := net.SplitHostPort(c.Advertise)
+			if err != nil {
+				return fmt.Errorf("cluster advertise: %w", err)
+			}
+			port = p
+		}
+		c.Listen = ":" + port
+	}
+	host, port, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		return fmt.Errorf("cluster listen: %w", err)
+	}
+	if c.Advertise == "" {
+		if host == "" || net.ParseIP(host).IsUnspecified() {
+			host = nodeName
+		}
+		c.Advertise = net.JoinHostPort(host, port)
+	}
+	return ValidateClusterAddress(c.Advertise)
+}
+
+func ValidateClusterAddress(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("cluster advertise: %w", err)
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if host == "" || net.ParseIP(host).IsUnspecified() || err != nil || n == 0 {
+		return fmt.Errorf("cluster advertise %q must specify a reachable host and nonzero port", addr)
+	}
+	return nil
 }
 
 // AdmissionConfig limits new sandbox boots; zero disables that dimension.
@@ -412,19 +476,16 @@ func LoadConfig() (*Config, error) {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parse config %s: %w", envPath, err)
 		}
-		if cfg.DataDir == "" {
-			cfg.DataDir = dir
-		}
 		cfg.ConfigPath = envPath
 		cfg.ConfigPaths = []string{envPath}
-		return cfg, nil
-	}
-
-	if err := loadLayeredConfig(cfg, "/etc/bhatti/config.yaml", "/var/lib/bhatti/config.yaml", filepath.Join(dir, "config.yaml")); err != nil {
+	} else if err := loadLayeredConfig(cfg, "/etc/bhatti/config.yaml", "/var/lib/bhatti/config.yaml", filepath.Join(dir, "config.yaml")); err != nil {
 		return nil, err
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = dir
+	}
+	if cfg.Instance != "" && !IsEntityName(cfg.Instance) {
+		return nil, fmt.Errorf("invalid instance name %q in %s", cfg.Instance, cfg.ConfigPath)
 	}
 	return cfg, nil
 }
@@ -461,6 +522,7 @@ func loadLayeredConfig(cfg *Config, systemPath, deprecatedPath, userPath string)
 		}
 		if cfg.ConfigPath == "" {
 			cfg.ConfigPath = userPath
+			cfg.Cluster = userCfg.Cluster
 		}
 	}
 	return nil

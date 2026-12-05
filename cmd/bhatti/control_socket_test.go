@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -89,6 +90,36 @@ func TestControlSocketOwnerOnlyByDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestControlSocketDoesNotReplaceLiveDaemon(t *testing.T) {
+	sock := filepath.Join(shortSocketDir(t), "api.sock")
+	first, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	first.SetUnlinkOnClose(false)
+	if second, err := listenControlSocket(sock); err == nil {
+		second.Close()
+		t.Fatal("replaced a live daemon's socket")
+	} else if !strings.Contains(err.Error(), "another bhatti daemon is serving") {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("original listener became unreachable: %v", err)
+	}
+	conn.Close()
+
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := listenControlSocket(sock)
+	if err != nil {
+		t.Fatalf("could not replace a dead daemon's socket: %v", err)
+	}
+	replacement.Close()
 }
 
 func TestControlSocketGroupPermissions(t *testing.T) {

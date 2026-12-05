@@ -98,7 +98,7 @@ func TestSystemdCollectorSeesPlacedHelpersMove(t *testing.T) {
 	}
 	markers := map[string]string{}
 	for name, l := range loads {
-		ps, err := vmPlacement(owner, l.id)
+		ps, err := defaultCgroupNamespace.vmPlacement(owner, l.id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,7 +106,7 @@ func TestSystemdCollectorSeesPlacedHelpersMove(t *testing.T) {
 		markers[name] = marker
 		e.vms[l.id] = &VM{ID: l.id, Status: "running", HelperPID: cmd.Process.Pid, netdKey: key, scope: placedScope{unit: ps.unit}}
 	}
-	netdPS, err := netdPlacement(owner)
+	netdPS, err := defaultCgroupNamespace.netdPlacement(owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestSystemdCollectorSeesPlacedHelpersMove(t *testing.T) {
 		waitFor(t, name+" to start work", func() bool { return exists(marker) })
 	}
 	waitFor(t, "the gateway to start", func() bool { return exists(netdMarker) })
-	hogPS, _ := vmPlacement(owner, loads["hog"].id)
+	hogPS, _ := defaultCgroupNamespace.vmPlacement(owner, loads["hog"].id)
 	waitFor(t, "the memory hog to touch its allocation", func() bool {
 		return readInt(t, cgroupDir(t, hogPS.path()), "memory.current") >= 90<<20
 	})
@@ -138,7 +138,7 @@ func TestSystemdCollectorSeesPlacedHelpersMove(t *testing.T) {
 		t.Fatalf("the rest of the first sample: %d owners, %d gateways, host %+v", len(first.Owners), len(first.Netds), first.Host)
 	}
 
-	burnPS, _ := vmPlacement(owner, loads["burn"].id)
+	burnPS, _ := defaultCgroupNamespace.vmPlacement(owner, loads["burn"].id)
 	advance := func(prev *collector.Snapshot) *collector.Snapshot {
 		t.Helper()
 		burn, _ := prev.Sandbox(loads["burn"].id)
@@ -232,7 +232,7 @@ func TestSystemdCollectorSeesPlacedHelpersMove(t *testing.T) {
 	// each is in its own scope.
 	for name, l := range loads {
 		sb, _ := second.Sandbox(l.id)
-		ps, _ := vmPlacement(owner, l.id)
+		ps, _ := defaultCgroupNamespace.vmPlacement(owner, l.id)
 		cg, err := procCgroupPath(sb.PID)
 		if err != nil || !memberOf(cg, ps) {
 			t.Errorf("%s's helper is in %q (%v), not in its scope", name, cg, err)
@@ -281,7 +281,7 @@ func TestSystemdCollectorAcrossAVMMRestart(t *testing.T) {
 	})
 	e := &Engine{vms: map[string]*VM{}, netds: map[string]*netdInstance{}, cg: m}
 	const id = "00000000000000c1"
-	ps, _ := vmPlacement(owner, id)
+	ps, _ := defaultCgroupNamespace.vmPlacement(owner, id)
 	start := func() *exec.Cmd {
 		cmd, marker := workHelper(t, m, ps, "while :; do :; done")
 		waitFor(t, "the burner to start", func() bool { return exists(marker) })

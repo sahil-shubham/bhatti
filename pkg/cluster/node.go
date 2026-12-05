@@ -27,6 +27,10 @@ const (
 	witnessRole = "witness"
 
 	rpcTimeout = 10 * time.Second
+	// leaderWait bounds how long a request waits for an election to settle before it is refused; a few election
+	// timeouts, short enough that a partitioned member answers promptly.
+	leaderWait         = 3 * time.Second
+	leaderPollInterval = 25 * time.Millisecond
 )
 
 // ErrNoQuorum means the operation could not be confirmed by a leader with a

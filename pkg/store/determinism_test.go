@@ -21,6 +21,7 @@ func TestStoreMutationDeterminism(t *testing.T) {
 	first.SetReplicator(replicator)
 	replayStoreMutations(t, local)
 	replayStoreMutations(t, first)
+	second.SetCommandGate(func(string, int) error { return errors.New("replicated apply must not consult the proposal gate") })
 
 	seen := make(map[commandKey]bool)
 	replayCtx := WithTime(t.Context(), time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))
@@ -109,6 +110,20 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	}
 
 	must(s.ApplyMigration(ctx, s.SchemaVersion()))
+	must(s.EnrollMember(ctx, Member{Name: "member-a", Address: "member-a:7443", Role: "member", Version: "one",
+		CommandVersions: map[string]int{"member.upsert": 1, "join_token.consume": 1}, SchemaVersion: s.SchemaVersion()}))
+	must(s.SetMemberCordoned(boundary, "member-a", true))
+	must(s.UpsertMember(later, Member{Name: "member-a", Address: "member-a:7443", Role: "member", Version: "two",
+		CommandVersions: map[string]int{"join_token.consume": 1, "member.upsert": 1}, SchemaVersion: s.SchemaVersion()}))
+	must(s.UpsertMember(ctx, Member{Name: "witness", Address: "witness:7443", Role: "witness"}))
+	must(s.RemoveMember(later, "witness"))
+	must(s.CreateJoinToken(ctx, "token-hash", "witness", end.In(time.FixedZone("historical", 33))))
+	if role, err := s.ConsumeJoinToken(boundary, "token-hash"); err != nil || role != "witness" {
+		t.Fatalf("consume join token: got %q, %v; want witness", role, err)
+	}
+	if _, err := s.ConsumeJoinToken(boundary, "token-hash"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("consume used join token: got %v; want ErrNotFound", err)
+	}
 	must(s.CreateUser(ctx, User{ID: "usr", Name: "owner", APIKeyHash: "key", CreatedAt: at}))
 	if subnet, err := s.CreateUserWithSubnet(ctx, User{ID: "unused", Name: "unused", APIKeyHash: "unused"}); err != nil || subnet != 1 {
 		t.Fatalf("allocate subnet: got %d, %v; want 1", subnet, err)
@@ -117,10 +132,11 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	must(s.RotateUserKey(ctx, "usr", "rotated-key"))
 	for _, id := range []string{"sb1", "sb2"} {
 		must(s.CreateSandbox(ctx, Sandbox{
-			ID: id, Name: id, Node: "member-a", CreatedBy: "usr", Status: "running", KeepHot: true, CreatedAt: at,
+			ID: id, Name: id, CreatedBy: "usr", Status: "running", KeepHot: true, CreatedAt: at,
 			EngineMeta: json.RawMessage(`{ "engine": 1 }`), NetPolicy: json.RawMessage(`{ "default": "deny" }`),
 		}))
 	}
+	must(s.StampNode(ctx, "member-a"))
 	must(s.ReserveSandbox(ctx, Reservation{ID: "boot", UserID: "usr", Name: "boot", Node: "member-a", MaxSandboxes: 8}))
 	must(s.CommitSandbox(boundary, &Sandbox{ID: "boot", Status: "running"}))
 	must(s.UpdateSandboxStatus(ctx, "boot", "unknown"))
@@ -391,12 +407,12 @@ func TestRejectedCommandRollsBackAndAdvancesReplica(t *testing.T) {
 
 func TestReplicaSchemaMigratesThroughLog(t *testing.T) {
 	ctx := t.Context()
-	s, err := OpenReplica(ctx, filepath.Join(t.TempDir(), "joining.db"))
+	s, err := OpenClustered(ctx, filepath.Join(t.TempDir(), "joining.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	current, build, err := s.SchemaVersions(ctx)
+	current, build, err := s.PendingMigrations(ctx)
 	if current != 0 || build <= current || err != nil {
 		t.Fatalf("joining replica auto-migrated: current = %d, build = %d, err = %v", current, build, err)
 	}
@@ -404,7 +420,7 @@ func TestReplicaSchemaMigratesThroughLog(t *testing.T) {
 	if err := s.ApplyMigration(ctx, build); err != nil {
 		t.Fatal(err)
 	}
-	if current, _, err := s.SchemaVersions(ctx); current != build || err != nil {
+	if current, _, err := s.PendingMigrations(ctx); current != build || err != nil {
 		t.Fatalf("replicated migration left version %d, %v; want %d", current, err, build)
 	}
 	if n, err := s.AppliedIndex(ctx); n != 1 || err != nil {

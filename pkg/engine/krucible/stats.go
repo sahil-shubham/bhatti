@@ -57,7 +57,7 @@ func (e *Engine) StatsTargets() engine.StatsTargets {
 		if running {
 			s.Accounting = e.cg.accounting(scope)
 			if s.Accounting == engine.AccountingCgroup || s.Accounting == engine.AccountingPartial {
-				if ps, err := vmPlacement(s.Owner, s.ID); err == nil {
+				if ps, err := e.cg.ns.vmPlacement(s.Owner, s.ID); err == nil {
 					s.Cgroup = e.helperCgroup(s.PID, ps)
 				}
 				if s.Cgroup == "" {
@@ -95,7 +95,7 @@ func (e *Engine) StatsTargets() engine.StatsTargets {
 		slug := ownerSlug(key)
 		n := engine.StatsNetd{Owner: slug, PID: pid, CtlSock: ctl, Accounting: e.cg.accounting(scope)}
 		if n.Accounting == engine.AccountingCgroup || n.Accounting == engine.AccountingPartial {
-			if ps, err := netdPlacement(slug); err == nil {
+			if ps, err := e.cg.ns.netdPlacement(slug); err == nil {
 				n.Cgroup = e.helperCgroup(pid, ps)
 			}
 			if n.Cgroup == "" {

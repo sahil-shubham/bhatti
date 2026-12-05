@@ -138,6 +138,18 @@ func adminReadDataDir() (string, error) {
 	return dir, nil
 }
 
+func openDiagnosticStore(ctx context.Context, dir string) (*store.Store, error) {
+	path := filepath.Join(dir, "state.db")
+	if clustered, err := clusterStateExists(dir); err != nil {
+		return nil, err
+	} else if clustered {
+		// The replica's schema may be waiting for the cluster to finish an
+		// upgrade. Local diagnostics must not advance it.
+		return store.OpenClustered(ctx, path)
+	}
+	return store.New(ctx, path)
+}
+
 // --- admin status ---
 
 var adminStatusCmd = &cobra.Command{
@@ -149,7 +161,7 @@ var adminStatusCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		st, err := store.New(ctx, filepath.Join(dataDir, "state.db"))
+		st, err := openDiagnosticStore(ctx, dataDir)
 		if err != nil {
 			return err
 		}
@@ -284,7 +296,7 @@ var adminEventsCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		st, err := store.New(cmd.Context(), filepath.Join(dataDir, "state.db"))
+		st, err := openDiagnosticStore(cmd.Context(), dataDir)
 		if err != nil {
 			return err
 		}

@@ -90,25 +90,45 @@ func (n *Node) route(ctx context.Context, req rpcRequest) (rpcResponse, error) {
 	if err := n.checkContext(ctx); err != nil {
 		return rpcResponse{}, err
 	}
-	if n.raft.State() == raft.Leader {
-		// Raft can retain the log data past the request's return, including
-		// after a canceled caller stops waiting for a pending proposal.
-		if req.Op == opPropose {
-			req.Data = bytes.Clone(req.Data)
+	// Right after a restart or during an election there is briefly no known leader. Nothing has been sent yet, so
+	// waiting for one is safe and turns a gap of a heartbeat or two into latency instead of a 503. A partitioned
+	// node still gives up after leaderWait.
+	waitUntil := time.Now().Add(leaderWait)
+	for {
+		if n.raft.State() == raft.Leader {
+			// Raft can retain the log data past the request's return, including
+			// after a canceled caller stops waiting for a pending proposal.
+			if req.Op == opPropose {
+				req.Data = bytes.Clone(req.Data)
+			}
+			return n.runLeader(ctx, req)
 		}
-		return n.runLeader(ctx, req)
-	}
-	_, leader := n.raft.LeaderWithID()
-	if leader != "" && leader != n.id {
-		// The protocol's leader ID is stable across changes to advertised
-		// addresses. Only dial the address in the current configuration.
-		for _, server := range n.configuration().Servers {
-			if server.ID == leader {
-				return n.exchange(ctx, server.Address, req)
+		_, leader := n.raft.LeaderWithID()
+		if leader != "" && leader != n.id {
+			// The protocol's leader ID is stable across changes to advertised
+			// addresses. Only dial the address in the current configuration.
+			for _, server := range n.configuration().Servers {
+				if server.ID != leader {
+					continue
+				}
+				resp, err := n.exchange(ctx, server.Address, req)
+				// A leader that just died still looks current until a heartbeat times out. The request never
+				// reached it, so trying again once the election settles can't apply it twice.
+				if errors.Is(err, errNotDelivered) && time.Now().Before(waitUntil) {
+					break
+				}
+				return resp, err
 			}
 		}
+		if time.Now().After(waitUntil) {
+			return rpcResponse{}, fmt.Errorf("%w: leader address is unknown", ErrNoQuorum)
+		}
+		select {
+		case <-ctx.Done():
+			return rpcResponse{}, fmt.Errorf("%w: leader address is unknown: %w", ErrNoQuorum, ctx.Err())
+		case <-time.After(leaderPollInterval):
+		}
 	}
-	return rpcResponse{}, fmt.Errorf("%w: leader address is unknown", ErrNoQuorum)
 }
 
 func (n *Node) exchange(ctx context.Context, addr raft.ServerAddress, req rpcRequest) (rpcResponse, error) {
@@ -118,7 +138,7 @@ func (n *Node) exchange(ctx context.Context, addr raft.ServerAddress, req rpcReq
 	defer stopNode()
 	conn, err := n.mux.Dial(dialCtx, string(addr), rpcALPN)
 	if err != nil {
-		return rpcResponse{}, n.rpcIOError(ctx, addr, err)
+		return rpcResponse{}, n.rpcIOError(ctx, addr, fmt.Errorf("%w: %w", errNotDelivered, err))
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(dialCtx, func() { _ = conn.Close() })
@@ -147,6 +167,9 @@ func (n *Node) rpcIOError(ctx context.Context, addr raft.ServerAddress, err erro
 	}
 	return fmt.Errorf("%w: RPC to %s: %w", ErrNoQuorum, addr, err)
 }
+
+// errNotDelivered marks a forward that failed before any byte reached the leader, so retrying it is safe.
+var errNotDelivered = errors.New("not delivered")
 
 func (n *Node) serveRPC() {
 	var handlers sync.WaitGroup

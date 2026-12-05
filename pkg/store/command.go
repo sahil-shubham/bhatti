@@ -54,10 +54,27 @@ func (s *Store) SetProposer(name string) {
 	s.proposer = name
 }
 
+// SetCommandGate controls which versions may be proposed. A nil gate allows all
+// commands. The gate may read the store and must support concurrent calls.
+func (s *Store) SetCommandGate(gate func(typ string, version int) error) {
+	if gate == nil {
+		s.commandGate.Store(nil)
+		return
+	}
+	s.commandGate.Store(&gate)
+}
+
 func (s *Store) propose(ctx context.Context, typ string, version int, args, ret any) error {
 	handler, ok := commandRegistry[commandKey{typ, version}]
 	if !ok {
 		return unknownCommand(typ, version)
+	}
+	// The gate may consult membership on this replica; don't hold dbMu while
+	// calling it. Once a command is committed, apply must never recheck it.
+	if gate := s.commandGate.Load(); gate != nil {
+		if err := (*gate)(typ, version); err != nil {
+			return &ClusterUpgradePending{Type: typ, Version: version, Cause: err}
+		}
 	}
 	s.dbMu.RLock()
 	if s.closed {

@@ -94,6 +94,7 @@ func newKrucibleEngine(cfg *pkg.Config) (engine.Engine, error) {
 	return krucible.New(krucible.Config{
 		Cgroups:      string(cfg.Cgroups),
 		DataDir:      cfg.DataDir,
+		Instance:     cfg.Instance,
 		BaseRootfs:   cfg.KrucibleRootfs,
 		BaseImage:    cfg.KrucibleBaseImage,
 		BlockRoot:    blockRoot,

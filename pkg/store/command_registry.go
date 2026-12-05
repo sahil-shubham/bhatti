@@ -87,6 +87,14 @@ const (
 	cmdInsertEvents   = "event.insert"
 	cmdPurgeOldEvents = "event.purge_old"
 
+	cmdUpsertMember     = "member.upsert"
+	cmdEnrollMember     = "member.enroll"
+	cmdSetMemberCordon  = "member.cordon"
+	cmdRemoveMember     = "member.remove"
+	cmdCreateJoinToken  = "join_token.create"
+	cmdConsumeJoinToken = "join_token.consume"
+	cmdStampNode        = "node.stamp"
+
 	cmdMigrate = "store.migrate"
 )
 
@@ -206,6 +214,14 @@ var commandRegistry = map[commandKey]commandHandler{
 
 	{cmdInsertEvents, commandV1}:   mutation(applyInsertEvents),
 	{cmdPurgeOldEvents, commandV1}: withResult(applyPurgeOldEvents),
+
+	{cmdUpsertMember, commandV1}:     mutation(applyUpsertMember),
+	{cmdEnrollMember, commandV1}:     mutation(applyEnrollMember),
+	{cmdSetMemberCordon, commandV1}:  mutation(applySetMemberCordoned),
+	{cmdRemoveMember, commandV1}:     mutation(applyRemoveMember),
+	{cmdCreateJoinToken, commandV1}:  mutation(applyCreateJoinToken),
+	{cmdConsumeJoinToken, commandV1}: withResult(applyConsumeJoinToken),
+	{cmdStampNode, commandV1}:        mutation(applyStampNode),
 
 	{cmdMigrate, commandV1}: mutation(applyMigration),
 }

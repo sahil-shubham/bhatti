@@ -34,7 +34,7 @@ func (e *Engine) addTestVM(t *testing.T, sd *fakeSystemd, id, user string, parti
 	t.Helper()
 	vm := &VM{ID: id, UserID: user, Status: "running", HelperPID: liveProcess(t), netIP: "100.64.0." + id[len(id)-1:]}
 	vm.netdKey = ownerKeyFor(user, id)
-	ps, err := vmPlacement(vm.cgroupOwner(), id)
+	ps, err := e.cg.ns.vmPlacement(vm.cgroupOwner(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,22 +56,31 @@ func findSandbox(t *testing.T, ts engine.StatsTargets, id string) engine.StatsSa
 }
 
 func TestStatsTargetsReportAPlacedVMWithItsCgroup(t *testing.T) {
-	sd := newFakeSystemd()
-	e := statsEngine(sd)
-	vm, ps := e.addTestVM(t, sd, "0000000000000001", "alice", false)
+	for _, tc := range []struct {
+		name, instance, prefix string
+	}{
+		{"legacy", "", "bhatti"},
+		{"named", "b", "bhatti_b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := newFakeSystemd()
+			e := statsEngine(sd)
+			e.cg.ns = cgroupsFor(tc.instance)
+			vm, ps := e.addTestVM(t, sd, "0000000000000001", "alice", false)
 
-	ts := e.StatsTargets()
-	s := findSandbox(t, ts, vm.ID)
-	if s.Owner != ownerSlug("u:alice") || s.UserID != "alice" || s.PID != vm.HelperPID || s.NetIP != "100.64.0.1" {
-		t.Errorf("sandbox = %+v", s)
-	}
-	if s.Accounting != engine.AccountingCgroup || s.Cgroup != ps.path() {
-		t.Errorf("accounting %q cgroup %q, want cgroup %q", s.Accounting, s.Cgroup, ps.path())
-	}
-	// The owner's slice is the scope's parent: what the kernel sums its
-	// sandboxes and gateway in.
-	if len(ts.Owners) != 1 || ts.Owners[0] != (engine.StatsOwner{Owner: s.Owner, UserID: "alice", Cgroup: "/bhatti.slice/bhatti-" + s.Owner + ".slice"}) {
-		t.Errorf("owners = %+v", ts.Owners)
+			ts := e.StatsTargets()
+			s := findSandbox(t, ts, vm.ID)
+			if s.Owner != ownerSlug("u:alice") || s.UserID != "alice" || s.PID != vm.HelperPID || s.NetIP != "100.64.0.1" {
+				t.Errorf("sandbox = %+v", s)
+			}
+			if s.Accounting != engine.AccountingCgroup || s.Cgroup != ps.path() {
+				t.Errorf("accounting %q cgroup %q, want cgroup %q", s.Accounting, s.Cgroup, ps.path())
+			}
+			want := "/" + tc.prefix + ".slice/" + tc.prefix + "-" + s.Owner + ".slice"
+			if len(ts.Owners) != 1 || ts.Owners[0] != (engine.StatsOwner{Owner: s.Owner, UserID: "alice", Cgroup: want}) {
+				t.Errorf("owners = %+v, want owner slice %s", ts.Owners, want)
+			}
+		})
 	}
 }
 
@@ -122,7 +131,7 @@ func TestStatsTargetsNeverNameACgroupTheHelperIsNotIn(t *testing.T) {
 	}
 
 	// Recorded as placed, but the helper is in another sandbox's scope.
-	other, err := vmPlacement(ownerSlug("u:alice"), "00000000000000ff")
+	other, err := defaultCgroupNamespace.vmPlacement(ownerSlug("u:alice"), "00000000000000ff")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +174,7 @@ func TestStatsTargetsListGatewaysAndOwnersTogether(t *testing.T) {
 	// alice's gateway, placed; bob's, running but never placed; carol's, whose
 	// lock is held by a start in progress; dave's, which has no process.
 	slug := ownerSlug("u:alice")
-	netdPS, err := netdPlacement(slug)
+	netdPS, err := defaultCgroupNamespace.netdPlacement(slug)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +235,7 @@ func TestStatsTargetsOfAnOwnerWithOnlyAGatewayHaveItsUserFromItsSandboxes(t *tes
 	vm.Status, vm.HelperPID, vm.scope = "stopped", 0, placedScope{}
 	vm.mu.Unlock()
 	slug := ownerSlug("u:alice")
-	netdPS, _ := netdPlacement(slug)
+	netdPS, _ := defaultCgroupNamespace.netdPlacement(slug)
 	alice := &netdInstance{owner: "u:alice", pid: liveProcess(t), scope: placedScope{unit: netdPS.unit}}
 	sd.place(alice.pid, netdPS)
 	e.netds["u:alice"] = alice

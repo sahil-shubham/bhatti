@@ -47,7 +47,7 @@ func systemdManager(t *testing.T, destructive bool) *cgroupManager {
 	if os.Geteuid() != 0 {
 		t.Skip("placing helpers needs root")
 	}
-	m, err := resolveCgroups("systemd", defaultCgroupHost())
+	m, err := defaultCgroupNamespace.resolve("systemd", defaultCgroupHost())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func startStandin(t *testing.T, m *cgroupManager, ps placementSpec, mode string)
 
 func vmSpecFor(t *testing.T, owner string, n int) placementSpec {
 	t.Helper()
-	ps, err := vmPlacement(owner, fmt.Sprintf("%016x", n))
+	ps, err := defaultCgroupNamespace.vmPlacement(owner, fmt.Sprintf("%016x", n))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestSystemdPlacesBeforeWorkAndAccounts(t *testing.T) {
 	m := systemdManager(t, false)
 	owner := testOwnerFor(t, m)
 	vmPS := vmSpecFor(t, owner, 1)
-	netdPS, err := netdPlacement(owner)
+	netdPS, err := defaultCgroupNamespace.netdPlacement(owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +187,7 @@ func TestSystemdPlacesBeforeWorkAndAccounts(t *testing.T) {
 	}
 
 	// Layout: bhatti.slice / the owner's slice / the scopes.
+	topSlice := defaultCgroupNamespace.slice("")
 	top := cgroupDir(t, "/"+topSlice)
 	ownerSlice := cgroupDir(t, "/"+topSlice+"/"+vmPS.slice())
 	vmScope, netdScope := cgroupDir(t, vmPS.path()), cgroupDir(t, netdPS.path())
@@ -486,7 +487,7 @@ func TestSystemdDaemonProcess(t *testing.T) {
 	if owner == "" {
 		t.Skip("not started as the daemon of another test")
 	}
-	m, err := resolveCgroups("systemd", defaultCgroupHost())
+	m, err := defaultCgroupNamespace.resolve("systemd", defaultCgroupHost())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +560,7 @@ func TestSystemdAdoptsAcrossARestart(t *testing.T) {
 	}
 
 	// A new daemon: a new manager, which adopts.
-	m2, err := resolveCgroups("systemd", defaultCgroupHost())
+	m2, err := defaultCgroupNamespace.resolve("systemd", defaultCgroupHost())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +628,7 @@ func TestSystemdModeSelection(t *testing.T) {
 	if st := m.status(); st.Mode != engine.CgroupSystemd || st.Reason != "" {
 		t.Fatalf("systemd mode status %+v", st)
 	}
-	auto, err := resolveCgroups("auto", defaultCgroupHost())
+	auto, err := defaultCgroupNamespace.resolve("auto", defaultCgroupHost())
 	if err != nil || auto.mode != engine.CgroupSystemd {
 		t.Fatalf("auto = %+v, %v; want systemd on this host", auto.status(), err)
 	}
@@ -635,12 +636,12 @@ func TestSystemdModeSelection(t *testing.T) {
 
 	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bhatti-test-bus")
 	started := time.Now()
-	none, err := resolveCgroups("auto", defaultCgroupHost())
+	none, err := defaultCgroupNamespace.resolve("auto", defaultCgroupHost())
 	if err != nil || none.mode != engine.CgroupNone || !strings.Contains(none.reason, "systemd's bus is unreachable") {
 		t.Fatalf("auto without the bus = %+v, %v", none.status(), err)
 	}
 	t.Logf("auto without the bus: %s (decided in %v)", none.reason, time.Since(started).Round(time.Microsecond))
-	if _, err := resolveCgroups("systemd", defaultCgroupHost()); err == nil || !strings.Contains(err.Error(), "systemd is required but unavailable") {
+	if _, err := defaultCgroupNamespace.resolve("systemd", defaultCgroupHost()); err == nil || !strings.Contains(err.Error(), "systemd is required but unavailable") {
 		t.Fatalf("systemd without the bus = %v, want a refusal", err)
 	}
 }
@@ -695,10 +696,10 @@ func TestSystemdFailsClosedWithoutTheBus(t *testing.T) {
 	if !pidAlive(placed.Process.Pid) {
 		t.Error("a helper placed earlier died with the bus")
 	}
-	if _, err := resolveCgroups("systemd", defaultCgroupHost()); err == nil {
+	if _, err := defaultCgroupNamespace.resolve("systemd", defaultCgroupHost()); err == nil {
 		t.Error("a daemon asking for systemd started without the bus")
 	}
-	if auto, err := resolveCgroups("auto", defaultCgroupHost()); err != nil || auto.mode != engine.CgroupNone {
+	if auto, err := defaultCgroupNamespace.resolve("auto", defaultCgroupHost()); err != nil || auto.mode != engine.CgroupNone {
 		t.Errorf("auto without the bus: %+v, %v", auto.status(), err)
 	}
 
@@ -746,7 +747,7 @@ func TestSystemdOOMKillOutlivesTheScope(t *testing.T) {
 	if err := m.waitMember(ctx, cmd.Process.Pid, ps); err != nil {
 		t.Fatal(err)
 	}
-	ownerSlice := cgroupDir(t, "/"+topSlice+"/"+ps.slice())
+	ownerSlice := cgroupDir(t, "/"+defaultCgroupNamespace.slice("")+"/"+ps.slice())
 	before := readCgroupFile(t, ownerSlice, "memory.events")
 	scopeDir := cgroupDir(t, ps.path())
 	if err := g.Open(); err != nil {
@@ -898,7 +899,7 @@ func TestSystemdLostStartReplyReleasesScopeName(t *testing.T) {
 			ps := vmSpecFor(t, owner, 903)
 			if kind == "netd" {
 				var err error
-				ps, err = netdPlacement(owner)
+				ps, err = defaultCgroupNamespace.netdPlacement(owner)
 				if err != nil {
 					t.Fatal(err)
 				}

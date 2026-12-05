@@ -30,16 +30,14 @@ import (
 // pauses and SAVEs) and from signalling it — and, on a kernel without
 // Landlock, from its disks. It costs a hash and a map.
 //
-// Every helper is also in vmmGroup, which shared read-only things open to:
-// the directories on the way to the images (search only) and shared bases.
+// Every helper is also in the instance's shared group, which shared read-only
+// things open to: the directories on the way to images (search only) and bases.
 // An owner's helpers also get its ephemeral netd socket group and its durable
 // node group. Private ancestors are daemon-owned and readable only by that
 // owner's node group, even when Landlock is unavailable.
 //
-// The ids come from 0x70000000 (1879048192) up: that shared group, then 2^20
-// per-sandbox ids, 2^20 ephemeral netd groups and 2^20 durable node groups —
-// above subordinate/container ids, below systemd's foreign range, and named
-// by no account.
+// Instance zero keeps the original block starting at 0x70000000. Every
+// named instance claims a disjoint block of the same pools (instance.go).
 const (
 	vmmGroup      = 0x70000000
 	vmmIDSlots    = 1 << 20
@@ -97,7 +95,7 @@ func (e *Engine) initConfinement() error {
 	e.kvmGID = kvm
 	// Searchable by the helpers, listable by nobody.
 	sandboxes := filepath.Join(e.cfg.DataDir, "sandboxes")
-	if err := os.Chown(sandboxes, 0, vmmGroup); err != nil {
+	if err := os.Chown(sandboxes, 0, int(e.ids.sharedGroup())); err != nil {
 		return err
 	}
 	if err := os.Chmod(sandboxes, 0o710); err != nil {
@@ -143,9 +141,8 @@ func within(dir, path string) bool {
 }
 
 // shareWithVMMs makes path usable by every helper through "other" permission
-// bit other, or through bit group with vmmGroup as its group. A path of ours
-// gets vmmGroup and the bit (its owner keeps it); anything else has to have
-// one of them already.
+// bit other, or through bit group with the instance's shared group. A path
+// of ours gets the group and the bit; anything else needs one of them already.
 func (e *Engine) shareWithVMMs(path string, other, group os.FileMode) error {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -161,13 +158,14 @@ func (e *Engine) shareWithVMMs(path string, other, group os.FileMode) error {
 			return fmt.Errorf("%s is a private node, not a universally shared image", path)
 		}
 	}
-	if fi.Mode()&other != 0 || (st.Gid == vmmGroup && fi.Mode()&group != 0) {
+	gid := e.ids.sharedGroup()
+	if fi.Mode()&other != 0 || (st.Gid == gid && fi.Mode()&group != 0) {
 		return nil
 	}
 	if !e.owns(path) {
 		return fmt.Errorf("bhatti-vmm runs unprivileged and can't reach %s (mode %v, owner %d:%d): open it to others", path, fi.Mode().Perm(), st.Uid, st.Gid)
 	}
-	if err := os.Chown(path, -1, vmmGroup); err != nil {
+	if err := os.Chown(path, -1, int(gid)); err != nil {
 		return err
 	}
 	return os.Chmod(path, fi.Mode()&(os.ModePerm|os.ModeSetgid|os.ModeSticky)|group)
@@ -207,8 +205,7 @@ func (e *Engine) vmmReadable(path string) error {
 }
 
 // vmmUIDFor returns vm's helper uid, reserving one the first time. The search
-// starts at a hash of the sandbox id, so helpers seldom share a uid even
-// across engines on one host; within one engine they never do.
+// starts at a hash of the sandbox id and never leaves this instance's block.
 func (e *Engine) vmmUIDFor(vm *VM) (uint32, error) {
 	vm.mu.Lock()
 	uid := vm.vmmUID
@@ -219,9 +216,10 @@ func (e *Engine) vmmUIDFor(vm *VM) (uint32, error) {
 	h := fnv.New32a()
 	h.Write([]byte(vm.ID))
 	start := h.Sum32()
+	base := e.ids.vmmUIDBase()
 	e.mu.Lock()
 	for i := uint32(0); i < vmmIDSlots; i++ {
-		u := vmmUIDBase + (start+i)%vmmIDSlots
+		u := base + (start+i)%vmmIDSlots
 		if _, taken := e.vmmIDs[u]; !taken {
 			e.vmmIDs[u] = vm.ID
 			uid = u
@@ -300,8 +298,9 @@ func (e *Engine) netdGIDLocked(ownerKey string) uint32 {
 	for _, inst := range e.netds {
 		taken[inst.vmmGID] = true
 	}
+	base := e.ids.netdGIDBase()
 	for i := uint32(0); i < vmmIDSlots; i++ {
-		if g := vmmNetGIDBase + (start+i)%vmmIDSlots; !taken[g] {
+		if g := base + (start+i)%vmmIDSlots; !taken[g] {
 			return g
 		}
 	}
@@ -347,7 +346,7 @@ func (e *Engine) confineCheckpoint(dir string) (string, func() error, error) {
 		}
 		cleanup = func() error { e.releaseVMM(vm); return nil }
 		p.UID, p.GID = uid, uid
-		p.Groups = []uint32{vmmGroup}
+		p.Groups = []uint32{e.ids.sharedGroup()}
 		if e.kvmGID != 0 {
 			p.Groups = append(p.Groups, e.kvmGID)
 		}
@@ -446,7 +445,7 @@ func (e *Engine) confineLaunch(ctx context.Context, vm *VM, spec VMSpec, specPat
 	p := VMMPolicy{Rules: []VMMRule{{specPath, vmmReadFile}, {"/dev/kvm", vmmDevice}}}
 	if e.dropVMM {
 		p.UID, p.GID = uid, uid
-		p.Groups = []uint32{vmmGroup, nodeGID}
+		p.Groups = []uint32{e.ids.sharedGroup(), nodeGID}
 		if e.kvmGID != 0 {
 			p.Groups = append(p.Groups, e.kvmGID)
 		}
@@ -533,7 +532,7 @@ func (e *Engine) confineLaunch(ctx context.Context, vm *VM, spec VMSpec, specPat
 			owner, group, mode, access := uid, uid, os.FileMode(0o600), vmmRWFile
 			if v.ReadOnly {
 				// May be attached to other sandboxes too.
-				owner, group, mode, access = 0, vmmGroup, 0o640, vmmReadFile
+				owner, group, mode, access = 0, e.ids.sharedGroup(), 0o640, vmmReadFile
 			}
 			if err := give(v.Path, owner, group, mode); err != nil {
 				return fail(err)
@@ -573,7 +572,7 @@ func (e *Engine) confineLaunch(ctx context.Context, vm *VM, spec VMSpec, specPat
 					return fail(err)
 				}
 			}
-			if err := give(dst, 0, vmmGroup, 0o640); err != nil {
+			if err := give(dst, 0, e.ids.sharedGroup(), 0o640); err != nil {
 				return fail(err)
 			}
 		}

@@ -112,6 +112,9 @@ type Server struct {
 	closed           bool
 	lifecycle        *serverLifecycle
 	onWorkerExit     func(string) // optional shutdown test hook, under bgMu
+	clusterAdmin     LocalClusterAdmin
+	clusterBarrier   func(context.Context) error
+	clusterReady     atomic.Bool
 	startTime        time.Time
 	lastActivity     sync.Map // engineID → time.Time — host-side activity cache
 	snapshotFailures sync.Map // engineID → *atomic.Int64 — consecutive snapshot failure count
@@ -450,7 +453,9 @@ func New(eng engine.Engine, st *store.Store, dataDir string, opts ...ServerOptio
 	}
 	s.routes()
 	s.handler = s.apiHandler()
-	s.startTaskCleanup()
+	if s.clusterBarrier == nil {
+		s.startTaskCleanup()
+	}
 	return s
 }
 

@@ -109,6 +109,9 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 		Alias:     alias,
 	}
 	if err := s.store.CreatePublishRule(r.Context(), rule); err != nil {
+		if writeClusterError(w, err) {
+			return
+		}
 		if errors.Is(err, store.ErrConflict) {
 			// Idempotent: return the existing rule instead of 409
 			existing, lerr := s.store.ListPublishRules(r.Context(), sb.ID)
@@ -203,7 +206,9 @@ func (s *Server) handleUnpublish(w http.ResponseWriter, r *http.Request) {
 	// Look up alias before deleting to invalidate route cache.
 	rules, _ := s.store.ListPublishRules(r.Context(), sb.ID)
 	if err := s.store.DeletePublishRule(r.Context(), user.ID, sb.ID, port); err != nil {
-		errResp(w, 404, err.Error())
+		if !writeClusterError(w, err) {
+			errResp(w, 404, err.Error())
+		}
 		return
 	}
 	for _, r := range rules {

@@ -431,30 +431,38 @@ func TestFailedMigrationNamesItsStep(t *testing.T) {
 // migrated past this one's last step was changed in ways this build can't see,
 // so it is refused untouched rather than run on blind.
 func TestNewRefusesADatabaseFromANewerBuild(t *testing.T) {
-	t.Run("New", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "state.db")
-		s, err := New(t.Context(), path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		newer := len(migrations) + 1
-		setUserVersion(t, s.db, newer)
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
+	for _, tc := range []struct {
+		name string
+		open func(context.Context, string) (*Store, error)
+	}{
+		{"New", New},
+		{"OpenClustered", OpenClustered},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.db")
+			s, err := New(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newer := len(migrations) + 1
+			setUserVersion(t, s.db, newer)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
 
-		opened, err := New(t.Context(), path)
-		if err == nil {
-			opened.Close()
-			t.Fatal("opened a database from a newer build")
-		}
-		if !errors.Is(err, errSchemaNewer) {
-			t.Errorf("refused for another reason: %v", err)
-		}
-		if v := userVersion(t, rawOpen(t, path)); v != newer {
-			t.Errorf("version after the refusal = %d, want it left at %d", v, newer)
-		}
-	})
+			opened, err := tc.open(t.Context(), path)
+			if err == nil {
+				opened.Close()
+				t.Fatal("opened a database from a newer build")
+			}
+			if !errors.Is(err, errSchemaNewer) {
+				t.Errorf("refused for another reason: %v", err)
+			}
+			if v := userVersion(t, rawOpen(t, path)); v != newer {
+				t.Errorf("version after the refusal = %d, want it left at %d", v, newer)
+			}
+		})
+	}
 
 	t.Run("no step runs", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "state.db")

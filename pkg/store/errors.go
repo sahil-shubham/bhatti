@@ -33,6 +33,20 @@ var (
 	ErrVolumeAttached = errors.New("volume is attached")
 )
 
+// ClusterUpgradePending refuses a proposal before it reaches the log when its
+// command version has not been enabled for the cluster.
+type ClusterUpgradePending struct {
+	Type    string
+	Version int
+	Cause   error
+}
+
+func (e *ClusterUpgradePending) Error() string {
+	return fmt.Sprintf("store: cluster upgrade pending for %s version %d: %v", e.Type, e.Version, e.Cause)
+}
+
+func (e *ClusterUpgradePending) Unwrap() error { return e.Cause }
+
 // kindError reads as msg and matches kind under errors.Is. Messages are
 // worded for the person who will read them and kept apart from kind so that
 // rewording one never changes which branch a caller takes.

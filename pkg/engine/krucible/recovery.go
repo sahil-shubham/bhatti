@@ -536,8 +536,8 @@ func (e *Engine) recover() error {
 // as stopped. Its record has lost track of it: a daemon that couldn't
 // recognise it (one rolled back across a change in how helpers are started,
 // say) recorded the sandbox stopped and let it run. It is no one's to adopt,
-// and the sandbox's next boot would share its disks with it. One /proc scan
-// covers every sandbox.
+// and the sandbox's next boot would share its disks with it. Match the full
+// spec path, not the sandbox ID: another daemon can run the same ID.
 func killStrays(recovered []*VM, binary string) {
 	stopped := map[string]*VM{}
 	for _, vm := range recovered {

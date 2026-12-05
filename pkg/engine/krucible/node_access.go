@@ -32,6 +32,7 @@ type nodeGroupReservation struct {
 type nodeGroupRegistry struct {
 	Version int                    `json:"version"`
 	Groups  []nodeGroupReservation `json:"groups"`
+	ids     instanceIDs            // the only host credential block this registry assigns
 }
 
 // Keep the logical identity within the OS account-name limit without needing
@@ -48,7 +49,10 @@ func nodeGroupSlot(owner string) uint32 {
 }
 
 func isNodeGID(gid uint32) bool {
-	return gid >= vmmNodeGIDBase && gid < vmmNodeGIDBase+vmmIDSlots
+	// Treat private nodes from every instance as private, including a link
+	// into another instance's data directory. Only ownsNodeGID authorizes use.
+	return gid >= vmmNodeGIDBase && gid < vmmGroup+(instanceIDSlots+1)*instanceIDStride &&
+		(gid-vmmNodeGIDBase)%instanceIDStride < vmmIDSlots
 }
 
 func (r *nodeGroupRegistry) owner(gid uint32) string {
@@ -71,7 +75,7 @@ func (r *nodeGroupRegistry) validate() error {
 	identities := make(map[string]bool, len(r.Groups))
 	gids := make(map[uint32]bool, len(r.Groups))
 	for _, g := range r.Groups {
-		if !validNodeOwner(g.Owner) || g.Identity != nodeOwnerIdentity(g.Owner) || !isNodeGID(g.GID) || identities[g.Identity] || gids[g.GID] {
+		if !validNodeOwner(g.Owner) || g.Identity != nodeOwnerIdentity(g.Owner) || !r.ids.ownsNodeGID(g.GID) || identities[g.Identity] || gids[g.GID] {
 			return fmt.Errorf("invalid or colliding node group reservation %q (%d)", g.Identity, g.GID)
 		}
 		identities[g.Identity], gids[g.GID] = true, true
@@ -97,8 +101,9 @@ func (r *nodeGroupRegistry) reserve(owner string) (uint32, bool, error) {
 		taken[g.GID] = true
 	}
 	start := nodeGroupSlot(owner)
+	base := r.ids.nodeGIDBase()
 	for i := range uint32(vmmIDSlots) {
-		gid := vmmNodeGIDBase + (start+i)%vmmIDSlots
+		gid := base + (start+i)%vmmIDSlots
 		if !taken[gid] {
 			r.Groups = append(r.Groups, nodeGroupReservation{Identity: identity, Owner: owner, GID: gid})
 			return gid, true, nil
@@ -117,7 +122,10 @@ func nodeAccessRecord(fi os.FileInfo) bool {
 // This lock is deliberately independent of .bases.lock: launch already holds
 // a shared bases lock and must not try to upgrade it to reserve an owner GID.
 func lockNodeGroups(dataDir string) (*os.File, error) {
-	path := filepath.Join(dataDir, nodeGroupsLock)
+	return lockDaemonFile(filepath.Join(dataDir, nodeGroupsLock))
+}
+
+func lockDaemonFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, err
@@ -140,13 +148,13 @@ func lockNodeGroups(dataDir string) (*os.File, error) {
 	return f, nil
 }
 
-func readNodeGroups(dataDir string) (nodeGroupRegistry, error) {
-	var r nodeGroupRegistry
-	path := filepath.Join(dataDir, nodeGroupsFile)
+func (e *Engine) readNodeGroups() (nodeGroupRegistry, error) {
+	r := nodeGroupRegistry{ids: e.ids}
+	path := filepath.Join(e.cfg.DataDir, nodeGroupsFile)
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		// A lost registry must not let a retained node's GID be reassigned.
-		entries, err := os.ReadDir(nodesDir(dataDir))
+		entries, err := os.ReadDir(nodesDir(e.cfg.DataDir))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return r, err
 		}
@@ -199,7 +207,7 @@ func (e *Engine) nodeGIDFor(vm *VM) (uint32, error) {
 		return 0, err
 	}
 	defer lock.Close()
-	r, err := readNodeGroups(e.cfg.DataDir)
+	r, err := e.readNodeGroups()
 	if err != nil {
 		return 0, err
 	}
@@ -287,7 +295,7 @@ func (e *Engine) prepareNodeAccess(path string) error {
 		return err
 	}
 	defer lock.Close()
-	r, err := readNodeGroups(e.cfg.DataDir)
+	r, err := e.readNodeGroups()
 	if err != nil {
 		return err
 	}
@@ -351,7 +359,7 @@ func (e *Engine) nodeReadable(path string, gid uint32) error {
 		return err
 	}
 	defer lock.Close()
-	r, err := readNodeGroups(e.cfg.DataDir)
+	r, err := e.readNodeGroups()
 	if err != nil {
 		return err
 	}
@@ -409,7 +417,7 @@ func (e *Engine) migrateNodeAccess() error {
 		return err
 	}
 	defer lock.Close()
-	r, registryErr := readNodeGroups(e.cfg.DataDir)
+	r, registryErr := e.readNodeGroups()
 	entries, err := os.ReadDir(nodesDir(e.cfg.DataDir))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(registryErr, err)

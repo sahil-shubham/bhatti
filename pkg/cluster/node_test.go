@@ -86,6 +86,31 @@ func TestLeaderShutdownDuringProposal(t *testing.T) {
 	}
 }
 
+func TestProposeDuringElectionWaitsForNewLeader(t *testing.T) {
+	c := newTestCluster(t)
+	a, b, d := c.voters()
+	old := c.leader(a, b, d)
+	c.propose(old, "before")
+	var others []*testReplica
+	for _, r := range []*testReplica{a, b, d} {
+		if r != old {
+			others = append(others, r)
+		}
+	}
+	must(t, old.Shutdown())
+	// The followers still name the dead leader until a heartbeat times out, then hold an election. A write that
+	// arrives in that gap waits for the new leader instead of failing with ErrNoQuorum.
+	if _, err := others[0].Propose(c.ctx, []byte("during-election")); err != nil {
+		t.Fatalf("propose right after the leader stopped = %v, want it to wait for the new leader", err)
+	}
+	for _, r := range others {
+		c.catchUp(r)
+		if got := r.sm.value("during-election"); got != 1 {
+			t.Fatalf("%s applied the write %d times, want once", r.cfg.Name, got)
+		}
+	}
+}
+
 func TestPartitionRequiresVoterQuorum(t *testing.T) {
 	c := newTestCluster(t)
 	a, b, d := c.voters()

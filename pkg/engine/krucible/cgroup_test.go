@@ -20,7 +20,7 @@ import (
 )
 
 func TestUnitNames(t *testing.T) {
-	vm, err := vmPlacement(testOwner, testID)
+	vm, err := defaultCgroupNamespace.vmPlacement(testOwner, testID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestUnitNames(t *testing.T) {
 	if want := "/bhatti.slice/bhatti-0123456789ab.slice/bhatti-0123456789ab-00000000000000a1.scope"; vm.path() != want {
 		t.Errorf("vm cgroup = %q, want %q", vm.path(), want)
 	}
-	netd, err := netdPlacement(testOwner)
+	netd, err := defaultCgroupNamespace.netdPlacement(testOwner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,18 +50,18 @@ func TestUnitNames(t *testing.T) {
 	}
 
 	for _, bad := range []string{"", "NETD", "A1", "a-1", "a.1", "a/1", "../x", "a b", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0", "é"} {
-		if _, err := vmPlacement(testOwner, bad); err == nil {
+		if _, err := defaultCgroupNamespace.vmPlacement(testOwner, bad); err == nil {
 			t.Errorf("sandbox id %q was accepted", bad)
 		}
-		if _, err := vmPlacement(bad, testID); err == nil {
+		if _, err := defaultCgroupNamespace.vmPlacement(bad, testID); err == nil {
 			t.Errorf("owner %q was accepted", bad)
 		}
-		if _, err := netdPlacement(bad); err == nil {
+		if _, err := defaultCgroupNamespace.netdPlacement(bad); err == nil {
 			t.Errorf("netd owner %q was accepted", bad)
 		}
 	}
 	// "netd" is how a gateway's scope ends, so no sandbox may be called that.
-	if _, err := vmPlacement(testOwner, "netd"); err == nil {
+	if _, err := defaultCgroupNamespace.vmPlacement(testOwner, "netd"); err == nil {
 		t.Error("a sandbox called netd would collide with its owner's gateway")
 	}
 }
@@ -98,8 +98,8 @@ func TestOwnerSlug(t *testing.T) {
 // controller on) and the gateway's.
 func TestPlacementProperties(t *testing.T) {
 	allowed := []string{"Description", "Slice", "PIDs", "CPUAccounting", "MemoryAccounting", "IOAccounting", "CollectMode", "AddRef", "CPUWeight"}
-	vm, _ := vmPlacement(testOwner, testID)
-	netd, _ := netdPlacement(testOwner)
+	vm, _ := defaultCgroupNamespace.vmPlacement(testOwner, testID)
+	netd, _ := defaultCgroupNamespace.netdPlacement(testOwner)
 	for name, props := range map[string][]unitProp{
 		"vm scope":   scopeProps(vm, 4242),
 		"netd scope": scopeProps(netd, 4242),
@@ -236,7 +236,7 @@ func TestResolveCgroups(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := tc.host()
-			m, err := resolveCgroups(tc.requested, h.host())
+			m, err := defaultCgroupNamespace.resolve(tc.requested, h.host())
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want one containing %q", err, tc.wantErr)
@@ -272,7 +272,7 @@ func TestResolveCgroups(t *testing.T) {
 // carries the default CPU weight so systemd turns the cpu controller on.
 func TestResolveCgroupsReadiesTheTopSlice(t *testing.T) {
 	h := goodHost()
-	if _, err := resolveCgroups("auto", h.host()); err != nil {
+	if _, err := defaultCgroupNamespace.resolve("auto", h.host()); err != nil {
 		t.Fatal(err)
 	}
 	u, ok := h.sd.unit("bhatti.slice")
@@ -294,7 +294,7 @@ func TestResolveCgroupsFallbackClosesTheConnection(t *testing.T) {
 	h.sd.startErr = func(string) error { return errors.New("refused") }
 	host := h.host()
 	host.dial = func(context.Context) (systemdAPI, error) { return fake, nil }
-	m, err := resolveCgroups("auto", host)
+	m, err := defaultCgroupNamespace.resolve("auto", host)
 	if err != nil || m.mode != engine.CgroupNone || m.placing() {
 		t.Fatalf("auto after a refused top slice: %+v, %v", m.status(), err)
 	}
@@ -547,7 +547,7 @@ func TestSlicesAreEnsuredOncePerDaemon(t *testing.T) {
 	sd := newFakeSystemd()
 	m := newTestManager(sd)
 	for i := range 2 {
-		ps, _ := vmPlacement(testOwner, fmt.Sprintf("%016x", i))
+		ps, _ := defaultCgroupNamespace.vmPlacement(testOwner, fmt.Sprintf("%016x", i))
 		ps.alive = pidAlive
 		if _, err := startHelper(t, m, ps, filepath.Join(t.TempDir(), "w"), nil); err != nil {
 			t.Fatal(err)
@@ -567,7 +567,7 @@ func TestSlicesAreEnsuredOncePerDaemon(t *testing.T) {
 		}
 		return nil
 	}
-	ps, _ := vmPlacement(testOwner, fmt.Sprintf("%016x", 9))
+	ps, _ := defaultCgroupNamespace.vmPlacement(testOwner, fmt.Sprintf("%016x", 9))
 	ps.alive = pidAlive
 	if _, err := startHelper(t, m, ps, filepath.Join(t.TempDir(), "w"), nil); err == nil {
 		t.Fatal("the injected failure didn't fail the placement")
@@ -594,7 +594,7 @@ func TestPlacementsInFlightAreBounded(t *testing.T) {
 	var cmds []*exec.Cmd
 	errs := make(chan error, launches)
 	for i := range launches {
-		ps, _ := vmPlacement(testOwner, fmt.Sprintf("%016x", i))
+		ps, _ := defaultCgroupNamespace.vmPlacement(testOwner, fmt.Sprintf("%016x", i))
 		ps.alive = pidAlive
 		cmd := helperCmd(t, filepath.Join(t.TempDir(), "w"))
 		mu.Lock()
@@ -909,14 +909,22 @@ func TestIsHelperRecognisesAGatedHelper(t *testing.T) {
 // TestRecoveryKillsAStrayHelperOfAStoppedSandbox: a helper still running the
 // spec of a sandbox recorded stopped (a daemon that couldn't recognise it let
 // it run) is killed at recovery, before anything can boot that sandbox again
-// on the same disks. A running sandbox's helper and an unrelated process
-// editing the stopped sandbox's exact spec are left alone.
+// on the same disks. It leaves running sandboxes, another daemon's helper
+// with the same sandbox ID, and an editor of the exact spec alone.
 func TestRecoveryKillsAStrayHelperOfAStoppedSandbox(t *testing.T) {
-	stoppedDir, runningDir := t.TempDir(), t.TempDir()
+	stoppedDir, runningDir := filepath.Join(t.TempDir(), "stopped"), t.TempDir()
+	foreignDir := filepath.Join(t.TempDir(), "stopped")
+	for _, dir := range []string{stoppedDir, foreignDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	stray := gatedStandin(t, filepath.Join(stoppedDir, "vmspec.json"))
 	editorSpec := filepath.Join(stoppedDir, "vmspec.json")
 	editor := gatedStandinAs(t, editorSpec, "vim")
 	live := gatedStandin(t, filepath.Join(runningDir, "vmspec.json"))
+	foreignSpec := filepath.Join(foreignDir, "vmspec.json")
+	foreign := gatedStandin(t, foreignSpec)
 
 	killStrays([]*VM{
 		{ID: "stopped", SandboxDir: stoppedDir, Status: "stopped"},
@@ -929,6 +937,9 @@ func TestRecoveryKillsAStrayHelperOfAStoppedSandbox(t *testing.T) {
 	}
 	if !running(editor, "vim", editorSpec) {
 		t.Fatal("an unrelated process editing the stopped sandbox's spec was killed")
+	}
+	if !running(foreign, filepath.Base(os.Args[0]), foreignSpec) {
+		t.Fatal("another instance's helper for the same sandbox ID was killed")
 	}
 }
 
@@ -1103,7 +1114,7 @@ func (s *lostScopeReplySystemd) UnrefUnit(ctx context.Context, name string) erro
 }
 
 func TestStartReconcilesLostScopeReply(t *testing.T) {
-	netd, err := netdPlacement(testOwner)
+	netd, err := defaultCgroupNamespace.netdPlacement(testOwner)
 	if err != nil {
 		t.Fatal(err)
 	}
