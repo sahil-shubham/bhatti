@@ -167,7 +167,7 @@ func TestCleanupOrphanedPublishRules(t *testing.T) {
 	// Destroy sb2
 	s.UpdateSandboxStatus(t.Context(), "sb2", "destroyed")
 
-	n, err := s.CleanupOrphanedPublishRules(t.Context())
+	n, err := s.CleanupOrphanedPublishRules(t.Context(), "self")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -614,45 +614,30 @@ func TestKeyRotation(t *testing.T) {
 	}
 }
 
-func TestNextSubnetIndex(t *testing.T) {
+func TestCreateUserWithSubnet(t *testing.T) {
 	s := testStore(t)
-
-	// No users → first subnet is 1
-	idx, err := s.NextSubnetIndex(t.Context())
-	if err != nil {
+	created := time.Date(2025, time.November, 20, 1, 2, 3, 0, time.FixedZone("test", 3600))
+	ctx := WithTime(t.Context(), created)
+	create := func(id string, want int) {
+		t.Helper()
+		idx, err := s.CreateUserWithSubnet(ctx, User{ID: id, Name: id, APIKeyHash: id})
+		if err != nil || idx != want {
+			t.Fatalf("create %s returned subnet %d, %v, want %d", id, idx, err, want)
+		}
+		u, err := s.GetUser(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.SubnetIndex != want || u.CreatedAt != created.UTC() {
+			t.Fatalf("stored %s with subnet %d at %s, want %d at %s", id, u.SubnetIndex, u.CreatedAt, want, created.UTC())
+		}
+	}
+	create("sub1", 1)
+	create("sub2", 2)
+	if err := s.CreateUser(ctx, User{ID: "sub5", Name: "sub5", APIKeyHash: "sub5", SubnetIndex: 5, CreatedAt: created.UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	if idx != 1 {
-		t.Fatalf("expected 1, got %d", idx)
-	}
-
-	// Create user with subnet 1
-	s.CreateUser(t.Context(), User{
-		ID: "usr_sub1", Name: "sub1", APIKeyHash: "h1",
-		SubnetIndex: 1, CreatedAt: time.Now(),
-	})
-
-	idx, err = s.NextSubnetIndex(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if idx != 2 {
-		t.Fatalf("expected 2, got %d", idx)
-	}
-
-	// Create user with subnet 5 (gap)
-	s.CreateUser(t.Context(), User{
-		ID: "usr_sub5", Name: "sub5", APIKeyHash: "h5",
-		SubnetIndex: 5, CreatedAt: time.Now(),
-	})
-
-	idx, err = s.NextSubnetIndex(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if idx != 6 {
-		t.Fatalf("expected 6, got %d", idx)
-	}
+	create("sub6", 6)
 }
 
 func TestSandboxNameUniquenessPerUser(t *testing.T) {

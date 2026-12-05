@@ -12,6 +12,7 @@ import (
 type Sandbox struct {
 	ID         string          `json:"id"`
 	Name       string          `json:"name"`
+	Node       string          `json:"-"`
 	TemplateID string          `json:"template_id"`
 	EngineID   string          `json:"engine_id"`
 	Status     string          `json:"status"`
@@ -40,7 +41,7 @@ type Sandbox struct {
 
 // SecretRecord tracks an encrypted secret.
 
-const sandboxCols = `id, name, template_id, engine_id, status, ip, engine_meta_json, created_by, created_at, stopped_at, keep_hot, COALESCE(shell_token_hash,''), COALESCE(cpus,1), COALESCE(memory_mb,1024), COALESCE(disk_size_mb,0), COALESCE(image,'minimal'), COALESCE(labels,'{}'), COALESCE(net_policy,''), has_init`
+const sandboxCols = `id, name, template_id, engine_id, status, ip, engine_meta_json, created_by, created_at, stopped_at, keep_hot, COALESCE(shell_token_hash,''), COALESCE(cpus,1), COALESCE(memory_mb,1024), COALESCE(disk_size_mb,0), COALESCE(image,'minimal'), COALESCE(labels,'{}'), COALESCE(net_policy,''), has_init, node`
 
 func (s *Store) CreateSandbox(ctx context.Context, sb Sandbox) error {
 	if sb.EngineMeta == nil {
@@ -58,10 +59,10 @@ func (s *Store) CreateSandbox(ctx context.Context, sb Sandbox) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(
-		ctx, `INSERT INTO sandboxes (id, name, template_id, engine_id, status, ip, engine_meta_json, created_by, created_at, keep_hot, cpus, memory_mb, disk_size_mb, image, labels, net_policy, has_init) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sb.ID, sb.Name, sb.TemplateID, sb.EngineID, sb.Status, sb.IP, string(sb.EngineMeta), sb.CreatedBy, sb.CreatedAt, keepHot, sb.CPUs, sb.MemoryMB, sb.DiskSizeMB, sb.Image, labelsJSON, string(sb.NetPolicy), hasInit,
-	)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO sandboxes
+		(id, name, template_id, engine_id, status, ip, engine_meta_json, created_by, created_at, keep_hot, cpus, memory_mb, disk_size_mb, image, labels, net_policy, has_init, node)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sb.ID, sb.Name, sb.TemplateID, sb.EngineID, sb.Status, sb.IP, string(sb.EngineMeta), sb.CreatedBy, sb.CreatedAt, keepHot, sb.CPUs, sb.MemoryMB, sb.DiskSizeMB, sb.Image, labelsJSON, string(sb.NetPolicy), hasInit, sb.Node)
 	return classify(err)
 }
 
@@ -82,38 +83,52 @@ func marshalLabels(labels map[string]string) (string, error) {
 // Use GetSandboxByID for internal/unscoped access.
 func (s *Store) GetSandbox(ctx context.Context, userID, idOrName string) (*Sandbox, error) {
 	// Try exact ID match first (deterministic, always unique)
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND created_by = ?`, idOrName, userID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND created_by = ? AND status != 'creating'`, idOrName, userID)
 	sb, err := scanSandbox(row)
 	if !errors.Is(err, ErrNotFound) {
 		return sb, err
 	}
 	// Fall back to name match
-	row = s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ?`, idOrName, userID)
+	row = s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND status != 'creating'`, idOrName, userID)
 	return scanSandbox(row)
 }
 
-// GetActiveSandboxByName returns a non-destroyed sandbox by name for a user.
+// GetActiveSandboxByName returns a committed, non-destroyed sandbox by name.
 // Returns ErrNotFound if no active sandbox with that name exists.
 func (s *Store) GetActiveSandboxByName(ctx context.Context, userID, name string) (*Sandbox, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND status != 'destroyed'`, name, userID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE name = ? AND created_by = ? AND status != 'destroyed' AND status != 'creating'`, name, userID)
 	return scanSandbox(row)
 }
 
-// GetSandboxByID returns a sandbox by ID regardless of owner. For internal use (thermal manager, recovery).
+// GetSandboxByID returns a committed sandbox by ID, regardless of owner.
 func (s *Store) GetSandboxByID(ctx context.Context, id string) (*Sandbox, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = ? AND status != 'creating'`, id)
 	return scanSandbox(row)
 }
 
-// GetSandboxByEngineID looks up a sandbox by its engine-assigned ID.
+// GetSandboxByEngineID looks up a committed sandbox by its engine ID.
 func (s *Store) GetSandboxByEngineID(ctx context.Context, engineID string) (*Sandbox, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE engine_id = ?`, engineID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE engine_id = ? AND status != 'creating'`, engineID)
 	return scanSandbox(row)
+}
+
+func (s *Store) GetNodeSandboxByID(ctx context.Context, node, id string) (*Sandbox, error) {
+	return scanSandbox(s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes
+		WHERE id = ? AND node IN ('', ?) AND status != 'creating'`, id, node))
+}
+
+func (s *Store) GetNodeSandboxByEngineID(ctx context.Context, node, engineID string) (*Sandbox, error) {
+	return scanSandbox(s.db.QueryRowContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes
+		WHERE engine_id = ? AND node IN ('', ?) AND status != 'creating'`, engineID, node))
 }
 
 // ListSandboxes returns sandboxes for a user.
 func (s *Store) ListSandboxes(ctx context.Context, userID string) ([]Sandbox, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE created_by = ? ORDER BY created_at DESC`, userID)
+	return s.listSandboxes(ctx, `WHERE created_by = ? AND status != 'creating'`, userID)
+}
+
+func (s *Store) listSandboxes(ctx context.Context, where string, args ...any) ([]Sandbox, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes `+where+` ORDER BY created_at DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -168,28 +183,37 @@ func labelsMatch(labels, filter map[string]string) bool {
 	return true
 }
 
-// ListAllSandboxes returns all sandboxes regardless of owner. For internal use (thermal manager, recovery, port scanner).
+// ListAllSandboxes returns the committed rows across owners for admin reads.
 func (s *Store) ListAllSandboxes(ctx context.Context) ([]Sandbox, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes ORDER BY created_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Sandbox
-	for rows.Next() {
-		sb, err := scanSandbox(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *sb)
-	}
-	return out, rows.Err()
+	return s.listSandboxes(ctx, `WHERE status != 'creating'`)
+}
+
+// ListNodeSandboxes treats rows from before node names as belonging to self.
+func (s *Store) ListNodeSandboxes(ctx context.Context, node string) ([]Sandbox, error) {
+	return s.listSandboxes(ctx, `WHERE node IN ('', ?) AND status != 'creating'`, node)
+}
+
+func (s *Store) ListNodeCreatingSandboxes(ctx context.Context, node string) ([]Sandbox, error) {
+	return s.listSandboxes(ctx, `WHERE node IN ('', ?) AND status = 'creating'`, node)
 }
 
 // CountUserSandboxes returns the number of non-destroyed sandboxes for a user.
 func (s *Store) CountUserSandboxes(ctx context.Context, userID string) (int, error) {
+	return countUserSandboxes(ctx, s.db, userID)
+}
+
+// CountUserCommittedSandboxes is the externally visible count: reservations
+// consume quota but are not yet visible to the user.
+func (s *Store) CountUserCommittedSandboxes(ctx context.Context, userID string) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE created_by = ? AND status != 'destroyed'`, userID).Scan(&count)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes
+		WHERE created_by = ? AND status != 'destroyed' AND status != 'creating'`, userID).Scan(&count)
+	return count, err
+}
+
+func countUserSandboxes(ctx context.Context, db rowQuerier, userID string) (int, error) {
+	var count int
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE created_by = ? AND status != 'destroyed'`, userID).Scan(&count)
 	return count, err
 }
 
@@ -304,8 +328,7 @@ func (s *Store) UpdateSandboxLabels(ctx context.Context, userID, id string, set 
 // StopSandbox records a stop the owner asked for (or one already confirmed
 // as deliberate): it also drops any pending keep_hot restart.
 func (s *Store) StopSandbox(ctx context.Context, id string) error {
-	now := time.Now()
-	_, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = 0 WHERE id = ?`, now, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = 0 WHERE id = ?`, now(ctx), id)
 	return err
 }
 
@@ -314,8 +337,7 @@ func (s *Store) StopSandbox(ctx context.Context, id string) error {
 // restart_pending so the next daemon start boots it even if this daemon
 // exits before its restart ran.
 func (s *Store) StopSandboxUnexpected(ctx context.Context, id string) error {
-	now := time.Now()
-	_, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = keep_hot WHERE id = ?`, now, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET status = 'stopped', stopped_at = ?, restart_pending = keep_hot WHERE id = ?`, now(ctx), id)
 	return err
 }
 
@@ -325,23 +347,10 @@ func (s *Store) ClearRestartPending(ctx context.Context, id string) error {
 	return err
 }
 
-// ListRestartPending returns the stopped keep_hot sandboxes that went down
-// without being asked and have not been restarted since.
-func (s *Store) ListRestartPending(ctx context.Context) ([]Sandbox, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE restart_pending = 1 AND keep_hot = 1 AND status = 'stopped' ORDER BY created_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Sandbox
-	for rows.Next() {
-		sb, err := scanSandbox(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *sb)
-	}
-	return out, rows.Err()
+// ListRestartPending returns this node's stopped keep_hot sandboxes that
+// went down without being asked and have not been restarted since.
+func (s *Store) ListRestartPending(ctx context.Context, node string) ([]Sandbox, error) {
+	return s.listSandboxes(ctx, `WHERE node IN ('', ?) AND restart_pending = 1 AND keep_hot = 1 AND status = 'stopped'`, node)
 }
 
 // DeleteSandbox removes a sandbox scoped to a user.
@@ -375,7 +384,7 @@ func scanSandbox(s scanner) (*Sandbox, error) {
 	var metaJSON, labelsJSON, netPolicy string
 	var stoppedAt sql.NullTime
 	var keepHot, hasInit int
-	err := s.Scan(&sb.ID, &sb.Name, &sb.TemplateID, &sb.EngineID, &sb.Status, &sb.IP, &metaJSON, &sb.CreatedBy, &sb.CreatedAt, &stoppedAt, &keepHot, &sb.ShellTokenHash, &sb.CPUs, &sb.MemoryMB, &sb.DiskSizeMB, &sb.Image, &labelsJSON, &netPolicy, &hasInit)
+	err := s.Scan(&sb.ID, &sb.Name, &sb.TemplateID, &sb.EngineID, &sb.Status, &sb.IP, &metaJSON, &sb.CreatedBy, &sb.CreatedAt, &stoppedAt, &keepHot, &sb.ShellTokenHash, &sb.CPUs, &sb.MemoryMB, &sb.DiskSizeMB, &sb.Image, &labelsJSON, &netPolicy, &hasInit, &sb.Node)
 	if err != nil {
 		return nil, classify(err)
 	}

@@ -13,7 +13,7 @@ import (
 // StartMetricsSnapshots starts a background goroutine that records
 // a metrics snapshot every 60 seconds. Counter fields are deltas since
 // the previous snapshot. Gauge fields are point-in-time values.
-func (s *Server) StartMetricsSnapshots() {
+func (s *Server) StartMetricsSnapshots(node *store.NodeDB) {
 	s.startBackground("metrics snapshots", func() {
 		// Initialize previous counter values to current (which are 0 on
 		// fresh start). First snapshot will have correct deltas.
@@ -48,8 +48,8 @@ func (s *Server) StartMetricsSnapshots() {
 					&prevProxy, &prevProxyErr, &prevProxyWakes, &prevProxyRL,
 					&prevDropped,
 				)
-				if err := s.store.InsertMetricsSnapshot(s.ctx, snap); err != nil {
-					slog.Error("metrics snapshot failed", "error", err)
+				if err := node.InsertMetricsSnapshot(s.ctx, snap); err != nil {
+					slog.Error("metrics.snapshot.failed", "error", err)
 				}
 			}
 		}
@@ -106,7 +106,7 @@ func (s *Server) collectSnapshot(
 	}
 
 	// Gauge: sandbox counts by thermal state
-	sandboxes, _ := s.store.ListAllSandboxes(s.ctx)
+	sandboxes, _ := s.store.ListNodeSandboxes(s.ctx, s.nodeName)
 	snap.SandboxesTotal = len(sandboxes)
 	if te, ok := thermalOf(s.engine); ok {
 		for _, sb := range sandboxes {
@@ -166,7 +166,7 @@ func (s *Server) collectSnapshot(
 
 // StartRetention starts a background goroutine that purges old events
 // and metrics snapshots hourly.
-func (s *Server) StartRetention() {
+func (s *Server) StartRetention(node *store.NodeDB) {
 	s.startBackground("event retention", func() {
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
@@ -180,10 +180,10 @@ func (s *Server) StartRetention() {
 				} else if n > 0 {
 					slog.Info("purged old events", "count", n)
 				}
-				if n, err := s.store.PurgeOldMetricsSnapshots(s.ctx, 30*24*time.Hour); err != nil {
-					slog.Warn("metrics retention failed", "error", err)
+				if n, err := node.PurgeOldMetricsSnapshots(s.ctx, 30*24*time.Hour); err != nil {
+					slog.Warn("metrics.retention.failed", "error", err)
 				} else if n > 0 {
-					slog.Info("purged old metrics snapshots", "count", n)
+					slog.Info("metrics.retention.purged", "count", n)
 				}
 			}
 		}

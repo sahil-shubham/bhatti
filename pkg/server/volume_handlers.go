@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sahil-shubham/bhatti/pkg/engine"
@@ -20,6 +21,47 @@ import (
 )
 
 // --- Persistent Volumes (v0.3) ---
+
+type volumeName struct{ userID, name string }
+
+type volumeAttachmentGate struct {
+	mu   sync.Mutex
+	refs int // holders and waiters; retain the gate until both are gone
+}
+
+// lockVolumeAttachments excludes new mounts while backups or journal repairs
+// touch the volume file, without holding a database transaction over that work.
+func (s *Server) lockVolumeAttachments(userID, name string) func() {
+	key := volumeName{userID, name}
+	s.volumeGateMu.Lock()
+	if s.volumeGates == nil {
+		s.volumeGates = make(map[volumeName]*volumeAttachmentGate)
+	}
+	gate := s.volumeGates[key]
+	if gate == nil {
+		gate = &volumeAttachmentGate{}
+		s.volumeGates[key] = gate
+	}
+	gate.refs++
+	s.volumeGateMu.Unlock()
+
+	gate.mu.Lock()
+	return func() {
+		gate.mu.Unlock()
+		s.volumeGateMu.Lock()
+		gate.refs--
+		if gate.refs == 0 {
+			delete(s.volumeGates, key)
+		}
+		s.volumeGateMu.Unlock()
+	}
+}
+
+func (s *Server) attachPersistentVolume(ctx context.Context, userID, name, sandboxID, mount string, readOnly bool) error {
+	unlock := s.lockVolumeAttachments(userID, name)
+	defer unlock()
+	return s.store.AttachPersistentVolume(ctx, userID, name, sandboxID, mount, readOnly)
+}
 
 // handleVolumeList serves GET /volumes.
 func (s *Server) handleVolumeList(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +114,7 @@ func (s *Server) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 	volPath := filepath.Join(volDir, req.Name+".ext4")
 
 	vol := store.PersistentVolume{
-		ID: genID(), UserID: user.ID, Name: req.Name,
+		ID: genID(), UserID: user.ID, Name: req.Name, Node: s.nodeName,
 		SizeMB: req.SizeMB, FilePath: volPath,
 		Status: "creating", CreatedAt: time.Now(),
 	}
@@ -133,7 +175,7 @@ func (s *Server) handleVolumeGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, name)
+	vol, err := s.store.InspectPersistentVolume(r.Context(), user.ID, name)
 	if err != nil {
 		errResp(w, 404, "not found")
 		return
@@ -207,7 +249,7 @@ func (s *Server) handleVolumeBackupCreate(w http.ResponseWriter, r *http.Request
 		errResp(w, 404, "volume not found")
 		return
 	}
-	result, err := s.performVolumeBackup(r.Context(), user, vol)
+	result, err := s.performVolumeBackup(r.Context(), vol)
 	if err != nil {
 		errRespInternal(w, r, "backup failed", err)
 		return
@@ -287,7 +329,7 @@ type stoppedVolumeBackupEngine interface {
 	BeginStoppedVolumeBackup(ctx context.Context, id string) (release func(), err error)
 }
 
-func (s *Server) performVolumeBackup(ctx context.Context, user *store.User, vol *store.PersistentVolume) (*store.VolumeBackup, error) {
+func (s *Server) performVolumeBackup(ctx context.Context, vol *store.PersistentVolume) (*store.VolumeBackup, error) {
 	tmpFile, mode, err := s.cloneVolumeForBackup(ctx, vol)
 	if err != nil {
 		return nil, err
@@ -298,7 +340,7 @@ func (s *Server) performVolumeBackup(ctx context.Context, user *store.User, vol 
 	// for an S3 upload or a slow zstd pass.
 	id := genID()
 	timestamp := time.Now().UTC().Format(time.RFC3339)
-	s3Key := fmt.Sprintf("volumes/%s/%s/%s-%s.ext4.zst", user.ID, vol.Name, timestamp, id)
+	s3Key := fmt.Sprintf("volumes/%s/%s/%s-%s.ext4.zst", vol.UserID, vol.Name, timestamp, id)
 	compressedFile := tmpFile + ".zst"
 	defer os.Remove(compressedFile)
 	if err := exec.CommandContext(ctx, "zstd", "-3", "-q", tmpFile, "-o", compressedFile).Run(); err != nil {
@@ -320,7 +362,7 @@ func (s *Server) performVolumeBackup(ctx context.Context, user *store.User, vol 
 	}
 
 	record := store.VolumeBackup{
-		ID: id, VolumeName: vol.Name, UserID: user.ID, S3Key: s3Key,
+		ID: id, VolumeName: vol.Name, UserID: vol.UserID, S3Key: s3Key,
 		SizeBytes: fi.Size(), ConsistencyMode: mode, CreatedAt: time.Now().UTC(),
 	}
 	if err := s.store.CreateVolumeBackup(ctx, record); err != nil {
@@ -330,7 +372,7 @@ func (s *Server) performVolumeBackup(ctx context.Context, user *store.User, vol 
 		"volume", vol.Name, "backup_id", id,
 		"size", fi.Size(), "s3_key", s3Key, "consistency_mode", mode)
 	s.RecordEvent(store.Event{
-		Type: "volume.backup_created", UserID: user.ID,
+		Type: "volume.backup_created", UserID: vol.UserID,
 		Meta: map[string]any{"name": vol.Name, "backup_id": id, "size_bytes": fi.Size(), "s3_key": s3Key, "consistency_mode": mode},
 	})
 	return &record, nil
@@ -355,7 +397,7 @@ func (s *Server) reconcileBackupUncleanStop(ctx context.Context, sb *store.Sandb
 // cloneVolumeForBackup holds each attached sandbox through the clone in
 // stable order: running guests quiesce; stopped guests cannot start mid-copy.
 func (s *Server) cloneVolumeForBackup(ctx context.Context, vol *store.PersistentVolume) (tmpFile, mode string, err error) {
-	unlockAttachments := s.store.LockPersistentVolumeAttachments(vol.UserID, vol.Name)
+	unlockAttachments := s.lockVolumeAttachments(vol.UserID, vol.Name)
 	defer unlockAttachments()
 	// The lock covers both this read and the clone, not the S3 upload.
 	current, err := s.store.GetPersistentVolume(ctx, vol.UserID, vol.Name)
@@ -372,7 +414,7 @@ func (s *Server) cloneVolumeForBackup(ctx context.Context, vol *store.Persistent
 	engineIDs := make([]string, 0, len(attachments))
 	sandboxes := make([]*store.Sandbox, 0, len(attachments))
 	for _, attachment := range attachments {
-		sb, err := s.store.GetSandboxByID(ctx, attachment.SandboxID)
+		sb, err := s.store.GetNodeSandboxByID(ctx, s.nodeName, attachment.SandboxID)
 		if err != nil {
 			return "", "", fmt.Errorf("load attached sandbox %q: %w", attachment.SandboxID, err)
 		}
@@ -618,7 +660,7 @@ func (s *Server) handleVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 	dstPath := filepath.Join(dstDir, req.Name+".ext4")
 
 	vol := store.PersistentVolume{
-		ID: genID(), UserID: user.ID, Name: req.Name,
+		ID: genID(), UserID: user.ID, Name: req.Name, Node: s.nodeName,
 		SizeMB: src.SizeMB, FilePath: dstPath,
 		Status: "creating", CreatedAt: time.Now(),
 	}

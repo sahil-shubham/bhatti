@@ -35,7 +35,7 @@ func TestThermalManagerRejectsEngineWithoutThermal(t *testing.T) {
 func createRunningBox(t *testing.T, srv *Server, eng *mockEngine, name string) string {
 	t.Helper()
 	// Create via engine
-	info, err := eng.Create(nil, engine.SandboxSpec{Name: name})
+	info, err := eng.Create(t.Context(), engine.SandboxSpec{Name: name})
 	if err != nil {
 		t.Fatal(err)
 	}

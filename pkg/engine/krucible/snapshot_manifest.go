@@ -14,10 +14,8 @@ import (
 const snapshotManifestFile = "manifest.json"
 
 // snapshotBootFile holds a memory snapshot's guestBoot: daemon metadata like
-// the manifest, readable by the daemon alone (its env can hold credentials a
-// user passed in). Like the manifest it stays out of exports, whose archive
-// has no member for it yet, so a copy resumed from an imported snapshot
-// cold-boots without its source's env, files and --init.
+// the manifest, readable by the daemon alone because its env can hold
+// credentials a user passed in.
 const snapshotBootFile = "boot.json"
 
 // guestBoot is what a memory copy's boot config keeps from its source: the
@@ -72,7 +70,7 @@ func readSnapshotManifest(dir string) (m krucibleSnapManifest, found bool, err e
 }
 
 func readDaemonMetadata(path string, value any) (bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, _, err := openDaemonMetadata(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -80,18 +78,28 @@ func readDaemonMetadata(path string, value any) (bool, error) {
 		return false, err
 	}
 	defer f.Close()
+	if err := json.NewDecoder(f).Decode(value); err != nil {
+		return false, fmt.Errorf("%s: %w", path, err)
+	}
+	return true, nil
+}
+
+func openDaemonMetadata(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
 	fi, err := f.Stat()
 	if err != nil {
-		return false, err
+		f.Close()
+		return nil, nil, err
 	}
 	// No writable aliases: a helper's hard link must not be able to change
 	// this record after the daemon has approved its contents.
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !fi.Mode().IsRegular() || !ok || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) || fi.Mode().Perm()&0o022 != 0 {
-		return false, fmt.Errorf("%s is not a daemon-owned metadata record", path)
+		f.Close()
+		return nil, nil, fmt.Errorf("%s is not a daemon-owned metadata record", path)
 	}
-	if err := json.NewDecoder(f).Decode(value); err != nil {
-		return false, fmt.Errorf("%s: %w", path, err)
-	}
-	return true, nil
+	return f, fi, nil
 }

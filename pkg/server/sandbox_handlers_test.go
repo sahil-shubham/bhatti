@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -342,6 +343,40 @@ func TestGetByName_PersistsStatusRefresh(t *testing.T) {
 	if stored.Status != "running" {
 		t.Fatalf("after GET-by-name refresh: store status = %q, want running (regression: #16)",
 			stored.Status)
+	}
+}
+
+func TestSandboxGetDoesNotWriteUnchangedStatus(t *testing.T) {
+	srv, ts := setup(t)
+	sb := createSandbox(t, ts, "unchanged-status")
+	db, err := sql.Open("sqlite", filepath.Join(srv.dataDir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// SQLite can optimize an unchanged row on disk, but an UPDATE still
+	// fires this trigger even if it sets status to its current value.
+	if _, err := db.ExecContext(t.Context(), `
+		CREATE TABLE sandbox_status_writes (sandbox_id TEXT NOT NULL);
+		CREATE TRIGGER count_sandbox_status_writes AFTER UPDATE OF status ON sandboxes
+		BEGIN
+			INSERT INTO sandbox_status_writes VALUES (NEW.id);
+		END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := doReq(t, ts, http.MethodGet, "/sandboxes/"+sb.ID, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get sandbox: got %d, want 200", resp.StatusCode)
+	}
+	var writes int
+	if err := db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM sandbox_status_writes WHERE sandbox_id = ?`, sb.ID).Scan(&writes); err != nil {
+		t.Fatal(err)
+	}
+	if writes != 0 {
+		t.Fatalf("GET with unchanged status ran %d status updates", writes)
 	}
 }
 
@@ -756,7 +791,7 @@ func TestReadOnlyAttachJournalRepairBlocksReadWriteAttach(t *testing.T) {
 	rwDone := make(chan error, 1)
 	go func() {
 		close(rwStarted)
-		rwDone <- srv.store.AttachPersistentVolume(context.Background(), "usr_test", volName, "competing-rw", "/data", false)
+		rwDone <- srv.attachPersistentVolume(context.Background(), "usr_test", volName, "competing-rw", "/data", false)
 	}()
 	<-rwStarted
 	premature := false

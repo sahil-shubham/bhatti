@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -90,7 +91,7 @@ func (s *Server) StartLifecycleEvents() {
 // it backs off, so a daemon that exits mid-backoff leaves the retry to the next
 // start. The restart workers are cancelled and joined by Close.
 func (s *Server) StartKeepHotRecovery() {
-	pending, err := s.store.ListRestartPending(s.ctx)
+	pending, err := s.store.ListRestartPending(s.ctx, s.nodeName)
 	if err != nil {
 		slog.Warn("keep-hot recovery: list pending restarts", "error", err)
 		return
@@ -147,23 +148,20 @@ func (s *Server) handleLifecycle(e engine.LifecycleEvent) {
 	var sb *store.Sandbox
 	var err error
 	if e.EngineID != "" {
-		sb, err = s.store.GetSandboxByEngineID(s.ctx, e.EngineID)
+		sb, err = s.store.GetNodeSandboxByEngineID(s.ctx, s.nodeName, e.EngineID)
 	}
 	if (e.EngineID == "" || err != nil) && e.SandboxID != "" {
-		sb, err = s.store.GetSandboxByID(s.ctx, e.SandboxID)
+		sb, err = s.store.GetNodeSandboxByID(s.ctx, s.nodeName, e.SandboxID)
 	}
-	if err != nil {
-		slog.Warn("engine lifecycle: sandbox lookup failed", "engine_id", e.EngineID, "sandbox_id", e.SandboxID, "error", err)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		slog.Warn("sandbox.lifecycle.lookup_failed", "engine_id", e.EngineID, "sandbox_id", e.SandboxID, "error", err)
 	}
-	if sb != nil && sb.Status == "destroyed" {
+	if sb == nil || sb.Status == "destroyed" {
 		return
 	}
 
 	switch e.Kind {
 	case engine.VMExited:
-		if sb == nil {
-			return
-		}
 		// Serialize exit persistence with a concurrent successful Start. An
 		// exit that wins the race must not be overwritten by the Start worker.
 		gate := s.lockTransition(sb.EngineID)
@@ -183,12 +181,8 @@ func (s *Server) handleLifecycle(e engine.LifecycleEvent) {
 			s.scheduleRestart(sb)
 		}
 	case engine.NetworkLost:
-		userID, sandboxID := e.UserID, e.SandboxID
-		if sb != nil {
-			userID, sandboxID = sb.CreatedBy, sb.ID
-		}
 		s.RecordEvent(store.Event{
-			Type: "sandbox.network_lost", UserID: userID, SandboxID: sandboxID,
+			Type: "sandbox.network_lost", UserID: sb.CreatedBy, SandboxID: sb.ID,
 			Meta: map[string]any{"reason": e.Reason},
 		})
 	default:
@@ -271,7 +265,7 @@ func (s *Server) completeRestart(sandboxID, engineID string) {
 	if !s.lifecycle.finishRestart(engineID) || s.ctx.Err() != nil {
 		return
 	}
-	sb, err := s.store.GetSandboxByID(s.ctx, sandboxID)
+	sb, err := s.store.GetNodeSandboxByID(s.ctx, s.nodeName, sandboxID)
 	if err == nil && sb.KeepHot && sb.Status == "stopped" {
 		s.scheduleRestart(sb)
 	}
@@ -305,7 +299,7 @@ func (s *Server) restartKeepHot(sandboxID, engineID string, delay time.Duration)
 		if s.lifecycle.restartAborted(engineID) {
 			return // the owner stopped it while the restart was backing off
 		}
-		sb, err := s.store.GetSandboxByID(s.ctx, sandboxID)
+		sb, err := s.store.GetNodeSandboxByID(s.ctx, s.nodeName, sandboxID)
 		if err != nil || !sb.KeepHot || sb.Status != "stopped" {
 			return // destroyed, disabled, or already woken by a request
 		}

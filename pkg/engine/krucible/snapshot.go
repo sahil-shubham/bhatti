@@ -498,7 +498,7 @@ func (e *Engine) resume(ctx context.Context, snapDir string, manifestJSON []byte
 	}
 	opts.snapshotDir = snapDir
 	opts.forcedToken = m.Token
-	// Snapshots taken before boot settings were recorded, and imports, have none.
+	// Older snapshots and archives did not always record boot settings.
 	var boot guestBoot
 	found, err := readDaemonMetadata(filepath.Join(snapDir, snapshotBootFile), &boot)
 	if err != nil {

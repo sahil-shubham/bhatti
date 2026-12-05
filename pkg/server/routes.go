@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/sahil-shubham/bhatti/pkg"
 	"github.com/sahil-shubham/bhatti/pkg/engine"
 	"github.com/sahil-shubham/bhatti/pkg/store"
 )
@@ -44,6 +44,7 @@ func open(pattern string, h http.HandlerFunc) route { return route{pattern, h, t
 func (s *Server) routeTable() []route {
 	return []route{
 		open("/health", s.handleHealth),
+		open("/_local/{resource}", s.handleLocalAdmin),
 
 		// The web shell is reached from a browser, which can't set an
 		// Authorization header: the page is static and the token is checked
@@ -179,10 +180,8 @@ func genID() string {
 	return hex.EncodeToString(b)
 }
 
-var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
-
 func isValidName(name string) bool {
-	return validNameRe.MatchString(name)
+	return pkg.IsEntityName(name)
 }
 
 // isValidMountPath validates that a volume mount path is safe.

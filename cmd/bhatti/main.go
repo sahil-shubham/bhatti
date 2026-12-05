@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -78,6 +79,10 @@ func runDaemon() {
 		slog.Error("invalid domain config", "error", err)
 		os.Exit(1)
 	}
+	if err := cfg.Admission.Validate(); err != nil {
+		slog.Error("admission.config_invalid", "error", err)
+		os.Exit(1)
+	}
 	if cfg.ConfigPath != "" {
 		slog.Info("config loaded", "path", cfg.ConfigPath)
 	} else {
@@ -87,6 +92,19 @@ func runDaemon() {
 	// Ensure data directory
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		slog.Error("create data dir", "error", err)
+		os.Exit(1)
+	}
+
+	lock, err := lockDataDir(cfg.DataDir, syscall.LOCK_EX)
+	if err != nil {
+		slog.Error("daemon.lock_failed", "data_dir", cfg.DataDir, "error", err)
+		os.Exit(1)
+	}
+	defer lock.Close()
+
+	nodeName, err := cfg.ResolveNodeName()
+	if err != nil {
+		slog.Error("daemon.node_name_failed", "error", err)
 		os.Exit(1)
 	}
 
@@ -105,6 +123,12 @@ func runDaemon() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	node, err := store.NewNodeDB(context.Background(), cfg.DataDir)
+	if err != nil {
+		slog.Error("store.node.open_failed", "error", err)
+		os.Exit(1)
+	}
+	defer node.Close()
 
 	// Create engine
 	var eng engine.Engine
@@ -136,19 +160,6 @@ func runDaemon() {
 	// stopped; srv.RecoverSandboxes below brings the store in line. There are no
 	// host TAP devices to reclaim (netd is userspace).
 
-	// Detach volumes orphaned by crashed sandboxes after krucible has
-	// reconciled its helpers in New.
-	if n, err := st.DetachOrphanedPersistentVolumes(context.Background()); err != nil {
-		slog.Warn("orphan volume detach failed", "error", err)
-	} else if n > 0 {
-		slog.Info("detached orphaned volume attachments", "count", n)
-	}
-
-	// v0.3: Reconcile orphaned volume files on disk.
-	// If daemon crashed between store.DeletePersistentVolume (removes DB row)
-	// and os.Remove (removes .ext4 file), the file lingers with no store record.
-	reconcileOrphanedVolumeFiles(context.Background(), cfg.DataDir, st)
-
 	// v0.3: Clean stale checkpoint temp dirs left by crashed checkpoints
 	snapshotDir := filepath.Join(cfg.DataDir, "snapshots")
 	if entries, err := os.ReadDir(snapshotDir); err == nil {
@@ -176,15 +187,8 @@ func runDaemon() {
 	// Uses user_id='' (admin images visible to all users). Idempotent — skips if already exists.
 	registerTierImages(context.Background(), cfg, st)
 
-	// v0.4: Clean orphaned publish rules
-	if n, err := st.CleanupOrphanedPublishRules(context.Background()); err != nil {
-		slog.Warn("orphaned publish rule cleanup failed", "error", err)
-	} else if n > 0 {
-		slog.Info("cleaned up orphaned publish rules", "count", n)
-	}
-
 	// Start server
-	var srvOpts []server.ServerOption
+	srvOpts := []server.ServerOption{server.WithNodeName(nodeName), server.WithAdmission(cfg.Admission)}
 
 	// Configure backup backend if S3 is configured
 	if cfg.Backup != nil && cfg.Backup.S3Endpoint != "" {
@@ -227,11 +231,18 @@ func runDaemon() {
 
 	// Start observability: event recorder, metrics snapshots, retention
 	srv.StartEventRecorder()
+	// The engine knows its adopted VMs now, so an interrupted boot can be
+	// destroyed before its reservation and volume attachments are released.
+	if err := srv.RecoverSandboxReservations(context.Background()); err != nil {
+		slog.Error("sandbox.reservation.recovery_failed", "error", err)
+		os.Exit(1)
+	}
+	reconcileNodeStorage(context.Background(), cfg.DataDir, nodeName, st)
 	// Before the thermal manager's first cycle, and after the recorder.
 	srv.RecoverSandboxes(context.Background())
 	// Register after recovery so queued engine exits cannot race store sync.
 	srv.StartLifecycleEvents()
-	srv.StartRetention()
+	srv.StartRetention(node)
 	// After the recorder: the broker audits every credential use and refusal.
 	srv.StartCredentialBroker()
 
@@ -261,7 +272,7 @@ func runDaemon() {
 	}
 
 	// Start metrics snapshots now that public proxy is wired up.
-	srv.StartMetricsSnapshots()
+	srv.StartMetricsSnapshots(node)
 
 	// What each sandbox, owner and the host use, read every 10 s and kept in
 	// memory for the API to serve. An engine that can't list what to measure
@@ -272,7 +283,7 @@ func runDaemon() {
 
 	// Record daemon.started event
 	recoveredCount := 0
-	if allSandboxes, err := st.ListAllSandboxes(context.Background()); err == nil {
+	if allSandboxes, err := st.ListNodeSandboxes(context.Background(), nodeName); err == nil {
 		for _, sb := range allSandboxes {
 			if sb.Status == "running" || sb.Status == "stopped" {
 				recoveredCount++
@@ -321,6 +332,36 @@ func runDaemon() {
 	slog.Info("shutdown complete")
 }
 
+const daemonLockFile = "daemon.lock"
+
+var errDataDirLocked = errors.New("another bhatti daemon or offline admin command is using the data directory")
+
+func lockDataDir(dataDir string, how int) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dataDir, daemonLockFile), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the file after closing: relocking a new inode would not exclude
+	// another process that already has this one open.
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errDataDirLocked
+		}
+		return nil, &os.PathError{Op: "flock", Path: f.Name(), Err: err}
+	}
+	return f, nil
+}
+
+func daemonRunning(dataDir string) bool {
+	f, err := os.Open(filepath.Join(dataDir, daemonLockFile))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
+}
+
 // setControlSocketPermissions keeps the socket owner-only unless a group was
 // explicitly configured. Socket access never replaces bearer-token auth.
 func setControlSocketPermissions(sock string, gid int, chown func(string, int, int) error) error {
@@ -355,7 +396,7 @@ func serveControlSocket(cfg *pkg.Config, srv *server.Server) *http.Server {
 		slog.Error("control socket permissions", "path", sock, "gid", cfg.APISocketGID, "error", err)
 		os.Exit(1)
 	}
-	s := &http.Server{Handler: srv}
+	s := &http.Server{Handler: srv, ConnContext: server.ControlConnContext}
 	go func() {
 		slog.Info("control API listening", "socket", sock)
 		if err := s.Serve(ln); err != http.ErrServerClosed {
@@ -497,10 +538,24 @@ func startDomainMode(cfg *pkg.Config, eng engine.Engine, st *store.Store, srv *s
 	return servers
 }
 
+func reconcileNodeStorage(ctx context.Context, dataDir, nodeName string, st *store.Store) {
+	if n, err := st.DetachOrphanedPersistentVolumes(ctx, nodeName); err != nil {
+		slog.Warn("volume.orphan_detach_failed", "error", err)
+	} else if n > 0 {
+		slog.Info("volume.orphans_detached", "count", n)
+	}
+	reconcileOrphanedVolumeFiles(ctx, dataDir, nodeName, st)
+	if n, err := st.CleanupOrphanedPublishRules(ctx, nodeName); err != nil {
+		slog.Warn("publish.orphan_cleanup_failed", "error", err)
+	} else if n > 0 {
+		slog.Info("publish.orphans_cleaned", "count", n)
+	}
+}
+
 // reconcileOrphanedVolumeFiles walks the volumes directory and removes
 // .ext4 files that have no matching store record. This handles the crash
 // window between store.DeletePersistentVolume and os.Remove.
-func reconcileOrphanedVolumeFiles(ctx context.Context, dataDir string, st *store.Store) {
+func reconcileOrphanedVolumeFiles(ctx context.Context, dataDir, nodeName string, st *store.Store) {
 	volRoot := filepath.Join(dataDir, "volumes")
 	userDirs, err := os.ReadDir(volRoot)
 	if err != nil {
@@ -521,16 +576,16 @@ func reconcileOrphanedVolumeFiles(ctx context.Context, dataDir string, st *store
 				continue
 			}
 			volName := strings.TrimSuffix(f.Name(), ".ext4")
-			exists, err := st.PersistentVolumeExists(ctx, userID, volName)
+			path := filepath.Join(userPath, f.Name())
+			exists, err := st.IsRecordedVolumeFile(ctx, nodeName, userID, volName, path)
 			if err != nil {
 				slog.Warn("skipping volume file cleanup: database lookup failed", "user_id", userID, "volume", volName, "error", err)
 				continue
 			}
 			if !exists {
-				orphanPath := filepath.Join(userPath, f.Name())
-				slog.Info("removing orphaned volume file", "path", orphanPath)
-				if err := os.Remove(orphanPath); err != nil {
-					slog.Warn("remove orphaned volume file", "path", orphanPath, "error", err)
+				slog.Info("volume.orphan_file_removed", "path", path)
+				if err := os.Remove(path); err != nil {
+					slog.Warn("volume.orphan_file_remove_failed", "path", path, "error", err)
 				}
 			}
 		}

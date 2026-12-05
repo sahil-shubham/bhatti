@@ -297,6 +297,15 @@ func TestDatabasesFromEveryReleaseConverge(t *testing.T) {
 					t.Errorf("table %s: %d rows before New, %d after", table, n, after[table])
 				}
 			}
+			for _, table := range []string{"sandboxes", "volumes_v2"} {
+				if before[table] == 0 {
+					continue
+				}
+				var local int
+				if err := s.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM `+table+` WHERE node = ''`).Scan(&local); err != nil || local != before[table] {
+					t.Errorf("%s: %d rows migrated as local, want %d: %v", table, local, before[table], err)
+				}
+			}
 		})
 	}
 }

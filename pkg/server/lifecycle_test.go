@@ -273,7 +273,7 @@ func TestKeepHotStartupRecoveryIsJoinedByClose(t *testing.T) {
 	}
 	// The VM went down with the daemon: the store still says running.
 	srv.RecoverSandboxes(context.Background())
-	if pending, err := srv.store.ListRestartPending(t.Context()); err != nil || len(pending) != 1 || pending[0].ID != sb.ID {
+	if pending, err := srv.store.ListRestartPending(t.Context(), srv.nodeName); err != nil || len(pending) != 1 || pending[0].ID != sb.ID {
 		t.Fatalf("restart-pending set = %+v (%v), want just %s", pending, err, sb.ID)
 	}
 	started := make(chan struct{})
@@ -329,7 +329,7 @@ func runStartupRecovery(t *testing.T, srv *Server) (due []store.Sandbox, logs st
 	slog.SetDefault(slog.New(slog.NewTextHandler(w, nil)))
 	defer slog.SetDefault(old)
 	srv.RecoverSandboxes(context.Background())
-	due, err := srv.store.ListRestartPending(t.Context())
+	due, err := srv.store.ListRestartPending(t.Context(), srv.nodeName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +525,7 @@ func crashedIntoBackoff(t *testing.T, srv *Server, ts *httptest.Server) store.Sa
 	case <-time.After(3 * time.Second):
 		t.Fatal("restart did not back off")
 	}
-	if pending, err := srv.store.ListRestartPending(t.Context()); err != nil || len(pending) != 1 || pending[0].ID != sb.ID {
+	if pending, err := srv.store.ListRestartPending(t.Context(), srv.nodeName); err != nil || len(pending) != 1 || pending[0].ID != sb.ID {
 		t.Fatalf("crashed keep_hot sandbox not marked for restart: %+v (%v)", pending, err)
 	}
 	return sb
@@ -549,7 +549,7 @@ func TestKeepHotCrashRestartSurvivesDaemonRestart(t *testing.T) {
 	if len(due) != 1 || starts != 1 || err != nil || got.Status != "running" {
 		t.Fatalf("crashed sandbox not revived: due=%d starts=%d status=%v (%v) logs=%s", len(due), starts, got, err, logs)
 	}
-	if pending, _ := srv.store.ListRestartPending(t.Context()); len(pending) != 0 {
+	if pending, _ := srv.store.ListRestartPending(t.Context(), srv.nodeName); len(pending) != 0 {
 		t.Fatalf("marker left after the boot: %+v", pending)
 	}
 }
@@ -617,7 +617,7 @@ func TestKeepHotStartupBootRetriesAfterTransientFailure(t *testing.T) {
 	if first, second := <-delays, <-delays; first != 0 || second != restartBackoff[1] {
 		t.Fatalf("retry delays %v, %v; want 0, %v", first, second, restartBackoff[1])
 	}
-	if pending, _ := srv.store.ListRestartPending(t.Context()); len(pending) != 0 {
+	if pending, _ := srv.store.ListRestartPending(t.Context(), srv.nodeName); len(pending) != 0 {
 		t.Fatalf("marker left after the boot: %+v", pending)
 	}
 }
@@ -694,7 +694,7 @@ func TestBackupUncleanStopMarksKeepHotForRestart(t *testing.T) {
 			t.Fatalf("%s: status %s after unclean stop", id, got.Status)
 		}
 	}
-	list, err := srv.store.ListRestartPending(t.Context())
+	list, err := srv.store.ListRestartPending(t.Context(), srv.nodeName)
 	if err != nil || len(list) != 1 || list[0].ID != hot {
 		t.Fatalf("restart-pending after failed thaw = %+v (%v), want just %s", list, err, hot)
 	}
@@ -862,10 +862,15 @@ func TestCloseCancelsDelayedKeepHotRestart(t *testing.T) {
 
 func TestCloseJoinsEveryServerLoopAndIsIdempotent(t *testing.T) {
 	srv, _ := setup(t)
+	node, err := store.NewNodeDB(t.Context(), srv.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
 	srv.StartEventRecorder()
 	srv.StartLifecycleEvents()
-	srv.StartRetention()
-	srv.StartMetricsSnapshots()
+	srv.StartRetention(node)
+	srv.StartMetricsSnapshots(node)
 	if err := srv.StartThermalManager(ThermalConfig{}); err != nil {
 		t.Fatal(err)
 	}

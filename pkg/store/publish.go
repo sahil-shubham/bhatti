@@ -20,9 +20,9 @@ type PublishRule struct {
 // already publishes the port. The message says which.
 func (s *Store) CreatePublishRule(ctx context.Context, rule PublishRule) error {
 	_, err := s.db.ExecContext(
-		ctx, `INSERT INTO publish_rules (id, sandbox_id, user_id, port, alias)
-		 VALUES (?, ?, ?, ?, ?)`,
-		rule.ID, rule.SandboxID, rule.UserID, rule.Port, rule.Alias,
+		ctx, `INSERT INTO publish_rules (id, sandbox_id, user_id, port, alias, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		rule.ID, rule.SandboxID, rule.UserID, rule.Port, rule.Alias, now(ctx).Format(time.DateTime),
 	)
 	err = classify(err)
 	if !errors.Is(err, ErrConflict) {
@@ -121,12 +121,15 @@ func (s *Store) DeletePublishRulesForSandbox(ctx context.Context, sandboxID stri
 	return res.RowsAffected()
 }
 
-// CleanupOrphanedPublishRules removes rules for destroyed/unknown/missing sandboxes.
-func (s *Store) CleanupOrphanedPublishRules(ctx context.Context) (int64, error) {
+// CleanupOrphanedPublishRules removes this node's dead sandboxes' rules.
+func (s *Store) CleanupOrphanedPublishRules(ctx context.Context, node string) (int64, error) {
+	// A missing sandbox has no owner. In P1 this is the only node, so
+	// reap its rule here; in P2 the cluster, not each member, must do so.
 	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM publish_rules WHERE sandbox_id NOT IN (
-			SELECT id FROM sandboxes WHERE status NOT IN ('destroyed', 'unknown')
-		)`)
+		DELETE FROM publish_rules AS r WHERE NOT EXISTS (
+			SELECT 1 FROM sandboxes AS s WHERE s.id = r.sandbox_id
+			AND (s.node NOT IN ('', ?) OR s.status NOT IN ('destroyed', 'unknown'))
+		)`, node)
 	if err != nil {
 		return 0, err
 	}

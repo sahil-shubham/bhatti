@@ -93,58 +93,6 @@ func TestInsertAndQueryEvents(t *testing.T) {
 	}
 }
 
-func TestMetricsSnapshots(t *testing.T) {
-	st, err := New(t.Context(), filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	// Insert snapshots
-	for i := 0; i < 3; i++ {
-		snap := MetricsSnapshot{
-			APIRequests:    int64(10 + i),
-			APIErrors:      int64(i),
-			SandboxesTotal: 5,
-			SandboxesHot:   2,
-			SandboxesWarm:  1,
-			SandboxesCold:  2,
-			HostLoad1m:     0.5,
-		}
-		if err := st.InsertMetricsSnapshot(t.Context(), snap); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Query all
-	snaps, err := st.QueryMetricsSnapshots(t.Context(), time.Time{}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(snaps) != 3 {
-		t.Fatalf("expected 3 snapshots, got %d", len(snaps))
-	}
-
-	// Sum
-	sums, err := st.SumMetricsSnapshots(t.Context(), time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 10 + 11 + 12 = 33
-	if sums.APIRequests != 33 {
-		t.Errorf("expected sum api_requests=33, got %d", sums.APIRequests)
-	}
-
-	// Latest
-	latest, err := st.LatestMetricsSnapshot(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if latest.APIRequests != 12 {
-		t.Errorf("expected latest api_requests=12, got %d", latest.APIRequests)
-	}
-}
-
 func TestRetention(t *testing.T) {
 	st, err := New(t.Context(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -158,9 +106,6 @@ func TestRetention(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertMetricsSnapshot(t.Context(), MetricsSnapshot{APIRequests: 1}); err != nil {
-		t.Fatal(err)
-	}
 
 	// Small sleep so the cutoff timestamp is strictly after the inserted rows
 	time.Sleep(10 * time.Millisecond)
@@ -172,14 +117,6 @@ func TestRetention(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("expected 1 event purged, got %d", n)
-	}
-
-	n, err = st.PurgeOldMetricsSnapshots(t.Context(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != 1 {
-		t.Errorf("expected 1 snapshot purged, got %d", n)
 	}
 
 	// Verify empty
@@ -460,11 +397,12 @@ func TestSandboxEventsBelongToTheOwner(t *testing.T) {
 // or, for a destroyed sandbox, from its other events when they agree.
 func TestLadderGivesOldSandboxEventsToTheOwner(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
-	st, err := New(t.Context(), path)
+	st, err := open(t.Context(), path, migrations[:4]) // before sandbox event owners
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateSandbox(t.Context(), Sandbox{ID: "live", Name: "live", Status: "running", CreatedBy: "usr_a", CreatedAt: time.Now()}); err != nil {
+	if _, err := st.db.ExecContext(t.Context(), `INSERT INTO sandboxes (id, name, status, created_by)
+		VALUES ('live', 'live', 'running', 'usr_a')`); err != nil {
 		t.Fatal(err)
 	}
 	for _, row := range [][3]string{
@@ -480,7 +418,6 @@ func TestLadderGivesOldSandboxEventsToTheOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	setUserVersion(t, st.db, len(migrations)-1)
 	st.Close()
 
 	st, err = New(t.Context(), path)

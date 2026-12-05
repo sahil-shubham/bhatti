@@ -18,7 +18,7 @@ type SandboxCA struct {
 
 func (s *Store) PutSandboxCA(ctx context.Context, ca SandboxCA) error {
 	if ca.CreatedAt.IsZero() {
-		ca.CreatedAt = time.Now().UTC()
+		ca.CreatedAt = now(ctx)
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO sandbox_cas (sandbox_id, user_id, cert_pem, key_enc, created_at)
 		VALUES (?, ?, ?, ?, ?)

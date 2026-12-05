@@ -8,7 +8,7 @@ import (
 
 func pendingIDs(t *testing.T, s *Store) []string {
 	t.Helper()
-	list, err := s.ListRestartPending(t.Context())
+	list, err := s.ListRestartPending(t.Context(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

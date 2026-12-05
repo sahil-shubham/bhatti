@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -81,20 +82,21 @@ func (s *Store) CreateSnapshot(ctx context.Context, snap SnapshotRecord) error {
 	if snap.Source.HasInit {
 		hasInit = 1
 	}
+	recordedAt := now(ctx)
 	if _, err := tx.ExecContext(
 		ctx, `INSERT INTO snapshots (`+snapshotCols+`)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		snap.ID, snap.UserID, snap.Name, snap.SourceSandbox,
 		snap.MemPath, snap.VMPath, snap.RootfsPath, snap.ConfigPath,
-		snap.ManifestJSON, snap.SizeMB, snap.CreatedAt,
-		snap.Source.Image, snap.Source.DiskSizeMB, hasInit, time.Now().UTC(),
+		snap.ManifestJSON, snap.SizeMB, snap.CreatedAt.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		snap.Source.Image, snap.Source.DiskSizeMB, hasInit, recordedAt,
 	); err != nil {
 		return classify(err)
 	}
 	if ca := snap.Substitution.CA; ca != nil {
 		created := ca.CreatedAt
 		if created.IsZero() {
-			created = time.Now()
+			created = recordedAt
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO snapshot_cas (snapshot_id, user_id, cert_pem, key_enc, created_at)
 			VALUES (?, ?, ?, ?, ?)`, snap.ID, snap.UserID, ca.CertPEM, ca.KeyEnc, created.UTC()); err != nil {
@@ -122,6 +124,7 @@ func scanSnapshot(row scanner) (*SnapshotRecord, error) {
 	var snap SnapshotRecord
 	var hasInit int
 	var recordedAt sql.NullTime
+	// The DATETIME decoder accepts both RFC3339 and the legacy time.Time.String representation.
 	if err := row.Scan(
 		&snap.ID, &snap.UserID, &snap.Name, &snap.SourceSandbox,
 		&snap.MemPath, &snap.VMPath, &snap.RootfsPath, &snap.ConfigPath,
@@ -194,7 +197,7 @@ func (s *Store) snapshotSubstitution(ctx context.Context, snapshotID string) (Sn
 // ListSnapshots returns all snapshots for a user, without their Substitution.
 func (s *Store) ListSnapshots(ctx context.Context, userID string) ([]SnapshotRecord, error) {
 	rows, err := s.db.QueryContext(
-		ctx, `SELECT `+snapshotCols+` FROM snapshots WHERE user_id = ? ORDER BY created_at DESC`, userID)
+		ctx, `SELECT `+snapshotCols+` FROM snapshots WHERE user_id = ?`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -207,6 +210,8 @@ func (s *Store) ListSnapshots(ctx context.Context, userID string) ([]SnapshotRec
 		}
 		out = append(out, *snap)
 	}
+	// Old and new timestamp encodings cannot be ordered as one SQL text column.
+	sort.SliceStable(out, func(i, j int) bool { return out[j].CreatedAt.Before(out[i].CreatedAt) })
 	return out, rows.Err()
 }
 

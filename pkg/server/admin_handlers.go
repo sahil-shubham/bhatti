@@ -487,7 +487,24 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		sandboxName = snapName + "-" + genID()[:6]
 	}
 
-	info, err := sr.ResumeFromManifestJSON(r.Context(), snapDir, []byte(snap.ManifestJSON), sandboxName, user.ID)
+	sbID := genID()
+	sb := store.Sandbox{
+		ID: sbID, Name: sandboxName, EngineID: genID(), CreatedBy: user.ID, Node: s.nodeName,
+		KeepHot: req.KeepHot, CPUs: float64(m.Vcpus), MemoryMB: int(m.MemMiB),
+	}
+	if !s.reserveSandbox(w, r, &sb, false) {
+		return
+	}
+	var info engine.SandboxInfo
+	committed := false
+	defer func() {
+		if !committed {
+			s.releaseSandbox(r.Context(), sbID, info.EngineID)
+		}
+	}()
+
+	bootCtx := engine.WithReservedEngineID(r.Context(), sb.EngineID)
+	info, err = sr.ResumeFromManifestJSON(bootCtx, snapDir, []byte(snap.ManifestJSON), sandboxName, user.ID)
 	if err != nil {
 		if errors.Is(err, engine.ErrGuestReseedFailed) {
 			s.RecordEvent(store.Event{
@@ -509,33 +526,12 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		inheritedFrom = "sandbox:" + snap.SourceSandbox
 	}
 
-	sbID := genID()
-	sb := store.Sandbox{
-		ID: sbID, Name: sandboxName, EngineID: info.EngineID,
-		Status: info.Status, IP: info.IP,
-		EngineMeta: json.RawMessage("{}"),
-		CreatedBy:  user.ID, CreatedAt: time.Now(),
-		KeepHot: req.KeepHot,
-		// The record shows the VM that was restored: its vCPUs and RAM from the
-		// manifest, the rest from its source's record (the restored disk carries
-		// the source's boot config, --init included).
-		CPUs: float64(m.Vcpus), MemoryMB: int(m.MemMiB),
-		DiskSizeMB: source.DiskSizeMB, Image: source.Image, HasInit: source.HasInit,
-	}
+	// The restored disk carries the image, size and boot config of the source.
+	sb.EngineID, sb.Status, sb.IP = info.EngineID, info.Status, info.IP
+	sb.EngineMeta = json.RawMessage("{}")
+	sb.DiskSizeMB, sb.Image, sb.HasInit = source.DiskSizeMB, source.Image, source.HasInit
 	if memory && len(m.NetPolicy) > 0 && string(m.NetPolicy) != "null" {
 		sb.NetPolicy = m.NetPolicy // the restore runs under the source's egress policy
-	}
-	if err := s.store.CreateSandbox(detached(r.Context()), sb); err != nil {
-		s.engine.Destroy(r.Context(), info.EngineID)
-		errRespInternal(w, r, "store sandbox failed", err)
-		return
-	}
-	var grants []store.SecretGrant
-	if memory {
-		// The restored guest trusts its source's CA and holds its placeholders
-		// (they're in the RAM and disk it came back with): give the new sandbox
-		// the same.
-		grants = s.inheritSubstitution(r.Context(), user.ID, sb, inheritedFrom, sub)
 	}
 
 	// Create volume_attachments for volumes in the snapshot manifest.
@@ -543,8 +539,7 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		if d.Role != "volume" || d.Name == "" {
 			continue
 		}
-		vol, err := s.store.GetPersistentVolume(r.Context(), user.ID, d.Name)
-		if err != nil {
+		if _, err := s.store.GetPersistentVolume(r.Context(), user.ID, d.Name); err != nil {
 			slog.Warn("snapshot resume: volume not found in store",
 				"volume", d.Name, "sandbox", sbID)
 			continue
@@ -553,13 +548,23 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		if mount == "" {
 			mount = "/vol-" + d.Name
 		}
-		if err := s.store.AttachPersistentVolume(
+		if err := s.attachPersistentVolume(
 			r.Context(), user.ID, d.Name, sbID, mount, d.ReadOnly,
 		); err != nil {
 			slog.Warn("snapshot resume: attach volume failed",
 				"volume", d.Name, "sandbox", sbID, "error", err)
 		}
-		_ = vol // used for store lookup
+	}
+
+	if err := s.store.CommitSandbox(detached(r.Context()), &sb); err != nil {
+		errRespInternal(w, r, "store sandbox failed", err)
+		return
+	}
+	committed = true
+	var grants []store.SecretGrant
+	if memory {
+		// The restored guest trusts its source's CA and holds its placeholders.
+		grants = s.inheritSubstitution(r.Context(), user.ID, sb, inheritedFrom, sub)
 	}
 
 	slog.Info("snapshot.resumed", "snapshot", snapName, "sandbox_id", sbID,

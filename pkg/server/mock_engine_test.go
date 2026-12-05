@@ -67,11 +67,15 @@ func newMockEngine() *mockEngine {
 	}
 }
 
-func (m *mockEngine) Create(_ context.Context, spec engine.SandboxSpec) (engine.SandboxInfo, error) {
+func (m *mockEngine) Create(ctx context.Context, spec engine.SandboxSpec) (engine.SandboxInfo, error) {
 	if m.CreateErr != nil {
 		return engine.SandboxInfo{}, m.CreateErr
 	}
-	id := fmt.Sprintf("mock-%d", m.nextID.Add(1))
+	serial := m.nextID.Add(1)
+	id := engine.ReservedEngineID(ctx)
+	if id == "" {
+		id = fmt.Sprintf("mock-%d", serial)
+	}
 	name := spec.Name
 	if name == "" {
 		name = id

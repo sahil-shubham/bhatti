@@ -56,29 +56,70 @@ func (s *Store) UpdateTaskProgress(ctx context.Context, id, progress string) err
 
 // CompleteTask marks a task as completed with a result.
 func (s *Store) CompleteTask(ctx context.Context, id, resultJSON string) error {
-	now := time.Now()
 	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'completed', result_json = ?, completed_at = ? WHERE id = ?`,
-		resultJSON, now, id)
+		resultJSON, now(ctx), id)
 	return err
 }
 
 // FailTask marks a task as failed with an error.
 func (s *Store) FailTask(ctx context.Context, id, errMsg string) error {
-	now := time.Now()
 	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'failed', error = ?, completed_at = ? WHERE id = ?`,
-		errMsg, now, id)
+		errMsg, now(ctx), id)
 	return err
 }
 
 // CleanupOldTasks removes completed/failed tasks older than the given duration.
 func (s *Store) CleanupOldTasks(ctx context.Context, maxAge time.Duration) (int64, error) {
-	cutoff := time.Now().Add(-maxAge)
-	res, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE created_at < ? AND status IN ('completed', 'failed')`, cutoff)
+	cutoff := now(ctx).Add(-maxAge)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	defer tx.Rollback()
+
+	ids, err := expiredTaskIDs(ctx, tx, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, tx.Commit()
+	}
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM tasks WHERE id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, id := range ids {
+		if _, err := stmt.ExecContext(ctx, id); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(ids)), nil
+}
+
+func expiredTaskIDs(ctx context.Context, tx *sql.Tx, cutoff time.Time) ([]string, error) {
+	// Prior writes used the host's local zone. Decode their instants rather
+	// than comparing their wall-clock text with the UTC command cutoff.
+	rows, err := tx.QueryContext(ctx, `SELECT id, created_at FROM tasks WHERE status IN ('completed', 'failed')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		var createdAt time.Time
+		if err := rows.Scan(&id, &createdAt); err != nil {
+			return nil, err
+		}
+		if createdAt.Before(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
 }
 
 // ==========================================================================

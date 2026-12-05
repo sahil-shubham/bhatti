@@ -1,7 +1,6 @@
 package krucible
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -50,8 +49,7 @@ func coldBoot(t *testing.T, ctx context.Context, e *Engine, id string) configdri
 // reapplies its boot config at every cold boot and removes a CA the config
 // doesn't name, so a copy's first stop and start used to boot it without
 // them. The copy keeps the settings, and the CA the server gives it; its
-// identity stays its own. The record stays the daemon's: an export leaves it
-// out, like the manifest.
+// identity stays its own.
 func TestMemoryCopiesColdBootWithTheirSourcesGuestSettings(t *testing.T) {
 	e := fakeReseedEngine(t, "supported")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -98,14 +96,6 @@ func TestMemoryCopiesColdBootWithTheirSourcesGuestSettings(t *testing.T) {
 		if has, known := e.HasInit(copy.ID); !known || !has {
 			t.Fatalf("%s: the engine says it has no --init", copy.Name)
 		}
-	}
-
-	var archive bytes.Buffer
-	if err := e.ExportSnapshot(ctx, &archive, filepath.Join(snapDir, "memory"), manifestJSON, engine.SnapshotExport{Name: "memory"}); err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(archive.Bytes(), []byte(snapshotBootFile)) {
-		t.Fatal("an exported snapshot carries the daemon's boot settings record")
 	}
 
 	if err := e.SetCACert(ctx, "missing", ca); err == nil {

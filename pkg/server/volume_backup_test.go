@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sahil-shubham/bhatti/pkg"
 	"github.com/sahil-shubham/bhatti/pkg/backup"
 	"github.com/sahil-shubham/bhatti/pkg/engine"
 	"github.com/sahil-shubham/bhatti/pkg/store"
@@ -127,7 +128,7 @@ func backupTrace(t *testing.T, path string) string {
 	return string(data)
 }
 
-func setupBackupTest(t *testing.T) (*Server, *backupTestEngine, *backupTestBackend, *store.User, *store.PersistentVolume, string) {
+func setupBackupTest(t *testing.T) (*Server, *backupTestEngine, *backupTestBackend, *store.PersistentVolume, string) {
 	t.Helper()
 	dir := t.TempDir()
 	trace := filepath.Join(dir, "trace")
@@ -166,7 +167,7 @@ func setupBackupTest(t *testing.T) (*Server, *backupTestEngine, *backupTestBacke
 	}
 	t.Setenv("PATH", commands+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("BHATTI_BACKUP_TEST_TRACE", trace)
-	return s, eng, backend, &store.User{ID: "usr", Name: "owner"}, vol, trace
+	return s, eng, backend, vol, trace
 }
 
 func addBackupTestAttachment(t *testing.T, s *Server, eng *backupTestEngine, sbID, mount string, readOnly bool) string {
@@ -182,14 +183,14 @@ func addBackupTestAttachment(t *testing.T, s *Server, eng *backupTestEngine, sbI
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store.AttachPersistentVolume(t.Context(), "usr", "data", sbID, mount, readOnly); err != nil {
+	if err := s.attachPersistentVolume(t.Context(), "usr", "data", sbID, mount, readOnly); err != nil {
 		t.Fatal(err)
 	}
 	return info.EngineID
 }
 
 func TestVolumeBackupWakesFreezesClonesThawsThenUploads(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	eng.thermal[id] = "warm"
 	rec := NewEventRecorder(s.store)
@@ -201,7 +202,7 @@ func TestVolumeBackupWakesFreezesClonesThawsThenUploads(t *testing.T) {
 		}
 	}()
 
-	result, err := s.performVolumeBackup(context.Background(), user, vol) // vol has no cached attachments
+	result, err := s.performVolumeBackup(context.Background(), vol) // vol has no cached attachments
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,9 +235,9 @@ func TestVolumeBackupWakesFreezesClonesThawsThenUploads(t *testing.T) {
 }
 
 func TestVolumeBackupCanonicalizesStoredGuestMountBeforeFreeze(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace/.", false)
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err != nil || result == nil || result.ConsistencyMode != "frozen" {
 		t.Fatalf("canonical mount backup failed: result=%+v err=%v", result, err)
 	}
@@ -247,13 +248,13 @@ func TestVolumeBackupCanonicalizesStoredGuestMountBeforeFreeze(t *testing.T) {
 }
 
 func TestVolumeBackupStoppedAttachmentRemainsStoppedAndDetached(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	if err := eng.Stop(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
 	// Store still says running; only the engine knows the guest is stopped.
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err != nil || result == nil || result.ConsistencyMode != "detached" {
 		t.Fatalf("stopped attachment must back up as detached: record=%+v err=%v", result, err)
 	}
@@ -267,13 +268,13 @@ func TestVolumeBackupStoppedAttachmentRemainsStoppedAndDetached(t *testing.T) {
 }
 
 func TestVolumeBackupStoppedAttachmentWithoutLeaseFailsClosed(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	if err := eng.Stop(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
 	s.engine = &legacyBackupTestEngine{mockEngine: eng.mockEngine, trace: trace}
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "cannot hold stopped") || backend.uploads != 0 {
 		t.Fatalf("stopped attachment without lease copied unsafely: record=%+v err=%v uploads=%d", result, err, backend.uploads)
 	}
@@ -283,12 +284,12 @@ func TestVolumeBackupStoppedAttachmentWithoutLeaseFailsClosed(t *testing.T) {
 }
 
 func TestVolumeBackupEngineRunningOverridesStaleStoppedStoreStatus(t *testing.T) {
-	s, eng, _, user, vol, trace := setupBackupTest(t)
+	s, eng, _, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	if err := s.store.UpdateSandboxStatus(t.Context(), "sb1", "stopped"); err != nil {
 		t.Fatal(err)
 	}
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err != nil || result == nil || result.ConsistencyMode != "frozen" {
 		t.Fatalf("running guest with stale stopped row must be quiesced: record=%+v err=%v", result, err)
 	}
@@ -298,12 +299,12 @@ func TestVolumeBackupEngineRunningOverridesStaleStoppedStoreStatus(t *testing.T)
 }
 
 func TestVolumeBackupRejectsUnknownAttachedSandboxState(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	eng.mu.Lock()
 	eng.sandboxes[id].Status = "unknown"
 	eng.mu.Unlock()
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "not safe for backup") || backend.uploads != 0 {
 		t.Fatalf("unknown guest state must fail closed: record=%+v err=%v uploads=%d", result, err, backend.uploads)
 	}
@@ -313,12 +314,12 @@ func TestVolumeBackupRejectsUnknownAttachedSandboxState(t *testing.T) {
 }
 
 func TestVolumeBackupRejectsUnqueryableAttachedSandbox(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	if err := eng.Destroy(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "status of attached sandbox") || backend.uploads != 0 {
 		t.Fatalf("failed status query must not imply a detached guest: result=%+v err=%v uploads=%d", result, err, backend.uploads)
 	}
@@ -328,10 +329,10 @@ func TestVolumeBackupRejectsUnqueryableAttachedSandbox(t *testing.T) {
 }
 
 func TestVolumeBackupCloningFailureStillThaws(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	t.Setenv("BHATTI_BACKUP_FAIL_COPY", "1")
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err == nil || result != nil || !strings.Contains(err.Error(), "clone volume") {
 		t.Fatalf("copy failure must fail backup: result=%+v err=%v", result, err)
 	}
@@ -345,14 +346,14 @@ func TestVolumeBackupCloningFailureStillThaws(t *testing.T) {
 }
 
 func TestVolumeBackupCanceledDuringCloneStillThaws(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	t.Setenv("BHATTI_BACKUP_HOLD_COPY", "1")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.performVolumeBackup(ctx, user, vol)
+		_, err := s.performVolumeBackup(ctx, vol)
 		result <- err
 	}()
 	timer := time.NewTimer(3 * time.Second)
@@ -383,7 +384,7 @@ func TestVolumeBackupCanceledDuringCloneStillThaws(t *testing.T) {
 }
 
 func TestVolumeBackupBlocksNewReadOnlyAttachmentUntilCloneAndThaw(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", true)
 	second, err := eng.Create(context.Background(), engine.SandboxSpec{Name: "sb2"})
 	if err != nil {
@@ -392,6 +393,11 @@ func TestVolumeBackupBlocksNewReadOnlyAttachmentUntilCloneAndThaw(t *testing.T) 
 	if err := s.store.CreateSandbox(t.Context(), store.Sandbox{
 		ID: "sb2", Name: "sb2", EngineID: second.EngineID,
 		Status: "running", CreatedBy: "usr", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.CreatePersistentVolume(t.Context(), store.PersistentVolume{
+		ID: "vol-other", UserID: "usr", Name: "other", Status: "ready", CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +413,7 @@ func TestVolumeBackupBlocksNewReadOnlyAttachmentUntilCloneAndThaw(t *testing.T) 
 	}
 	completed := make(chan backupResult, 1)
 	go func() {
-		record, err := s.performVolumeBackup(ctx, user, vol)
+		record, err := s.performVolumeBackup(ctx, vol)
 		completed <- backupResult{record: record, err: err}
 	}()
 	timer := time.NewTimer(3 * time.Second)
@@ -427,13 +433,25 @@ func TestVolumeBackupBlocksNewReadOnlyAttachmentUntilCloneAndThaw(t *testing.T) 
 	attached := make(chan error, 1)
 	go func() {
 		close(started)
-		attached <- s.store.AttachPersistentVolume(context.Background(), "usr", "data", "sb2", "/read-b", true)
+		attached <- s.attachPersistentVolume(ctx, "usr", "data", "sb2", "/read-b", true)
 	}()
 	<-started
 	select {
 	case err := <-attached:
 		t.Fatalf("new guest attached to volume while clone was in progress: %v", err)
 	case <-time.After(30 * time.Millisecond):
+	}
+	otherAttached := make(chan error, 1)
+	go func() {
+		otherAttached <- s.attachPersistentVolume(ctx, "usr", "other", "sb2", "/other", true)
+	}()
+	select {
+	case err := <-otherAttached:
+		if err != nil {
+			t.Fatalf("could not attach unrelated volume during clone: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("backup blocked an unrelated volume attachment")
 	}
 	if err := os.WriteFile(releaseCopy, []byte("go"), 0600); err != nil {
 		t.Fatal(err)
@@ -464,10 +482,10 @@ func TestVolumeBackupBlocksNewReadOnlyAttachmentUntilCloneAndThaw(t *testing.T) 
 }
 
 func TestVolumeBackupThawFailureDoesNotPublish(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	eng.thawError = errors.New("thaw refused")
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "thaw refused") {
 		t.Fatalf("thaw failure must fail backup: result=%+v err=%v", result, err)
 	}
@@ -481,7 +499,7 @@ func TestVolumeBackupThawFailureDoesNotPublish(t *testing.T) {
 }
 
 func TestVolumeBackupUnconfirmedThawPersistsStoppedSandboxAndEvent(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	rec := NewEventRecorder(s.store)
 	s.events = rec
@@ -492,7 +510,7 @@ func TestVolumeBackupUnconfirmedThawPersistsStoppedSandboxAndEvent(t *testing.T)
 		}
 	}()
 	eng.thawError = &fakeBackupUncleanStop{reason: "guest thaw ACK lost"}
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "guest thaw ACK lost") {
 		t.Fatalf("unconfirmed thaw was hidden: result=%+v err=%v", result, err)
 	}
@@ -516,10 +534,10 @@ func TestVolumeBackupUnconfirmedThawPersistsStoppedSandboxAndEvent(t *testing.T)
 }
 
 func TestVolumeBackupAmbiguousFreezeAndFailedCleanupPersistsStoppedState(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	eng.beginError[id] = &fakeBackupUncleanStop{reason: "freeze ACK lost and thaw unconfirmed"}
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "thaw unconfirmed") || backend.uploads != 0 {
 		t.Fatalf("ambiguous freeze cleanup was not surfaced: result=%+v err=%v uploads=%d", result, err, backend.uploads)
 	}
@@ -533,11 +551,11 @@ func TestVolumeBackupAmbiguousFreezeAndFailedCleanupPersistsStoppedState(t *test
 }
 
 func TestVolumeBackupSecondGuestQuiesceFailureThawsFirstWithoutCopy(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	idA := addBackupTestAttachment(t, s, eng, "sbA", "/read-a", true)
 	idB := addBackupTestAttachment(t, s, eng, "sbB", "/read-b", true)
 	eng.beginError[idB] = errors.New("agent unavailable")
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "agent unavailable") {
 		t.Fatalf("second guest failure must abort backup: result=%+v err=%v", result, err)
 	}
@@ -550,10 +568,10 @@ func TestVolumeBackupSecondGuestQuiesceFailureThawsFirstWithoutCopy(t *testing.T
 }
 
 func TestVolumeBackupFreezesEveryReadOnlyGuestBeforeCopy(t *testing.T) {
-	s, eng, _, user, vol, trace := setupBackupTest(t)
+	s, eng, _, vol, trace := setupBackupTest(t)
 	idB := addBackupTestAttachment(t, s, eng, "sbB", "/read-b", true)
 	idA := addBackupTestAttachment(t, s, eng, "sbA", "/read-a", true)
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,11 +583,11 @@ func TestVolumeBackupFreezesEveryReadOnlyGuestBeforeCopy(t *testing.T) {
 }
 
 func TestVolumeBackupMultipleReadOnlyGuestsAndSyncOnlyMode(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
+	s, eng, backend, vol, trace := setupBackupTest(t)
 	idB := addBackupTestAttachment(t, s, eng, "sbB", "/read-b", true)
 	idA := addBackupTestAttachment(t, s, eng, "sbA", "/read-a", true)
 	eng.guestModes[idB] = "sync_only"
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,12 +605,12 @@ func TestVolumeBackupMultipleReadOnlyGuestsAndSyncOnlyMode(t *testing.T) {
 }
 
 func TestVolumeBackupDetachedAndUnsupportedLiveEngine(t *testing.T) {
-	s, eng, backend, user, vol, trace := setupBackupTest(t)
-	result, err := s.performVolumeBackup(context.Background(), user, vol)
+	s, eng, backend, vol, trace := setupBackupTest(t)
+	result, err := s.performVolumeBackup(context.Background(), vol)
 	if err != nil || result == nil || result.ConsistencyMode != "detached" || backend.uploads != 1 {
 		t.Fatalf("detached mode: backup=%+v uploads=%d err=%v", result, backend.uploads, err)
 	}
-	result, err = s.performVolumeBackup(context.Background(), user, vol)
+	result, err = s.performVolumeBackup(context.Background(), vol)
 	if err != nil || result == nil || result.ConsistencyMode != "detached" || backend.uploads != 2 {
 		t.Fatalf("second detached backup: backup=%+v uploads=%d err=%v", result, backend.uploads, err)
 	}
@@ -601,7 +619,7 @@ func TestVolumeBackupDetachedAndUnsupportedLiveEngine(t *testing.T) {
 	}
 	id := addBackupTestAttachment(t, s, eng, "sb1", "/workspace", false)
 	s.engine = &legacyBackupTestEngine{mockEngine: eng.mockEngine, trace: trace}
-	result, err = s.performVolumeBackup(context.Background(), user, vol)
+	result, err = s.performVolumeBackup(context.Background(), vol)
 	if result != nil || !errors.Is(err, engine.ErrNotSupported) || backend.uploads != 2 {
 		t.Fatalf("engine without lifecycle lease must refuse live copy: result=%+v err=%v uploads=%d", result, err, backend.uploads)
 	}
@@ -621,4 +639,24 @@ func (e *legacyBackupTestEngine) Exec(ctx context.Context, id string, argv []str
 	}
 	appendBackupTrace(e.trace, "sync "+id)
 	return e.mockEngine.Exec(ctx, id, argv)
+}
+
+func TestScheduledBackupOnlyUploadsNodeVolumes(t *testing.T) {
+	s, _, backend, local, _ := setupBackupTest(t)
+	s.nodeName = "self"
+	ctx := t.Context()
+	for _, id := range []string{local.UserID, "foreign"} {
+		if err := s.store.CreateUser(ctx, store.User{ID: id, Name: id, APIKeyHash: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	foreign := *local
+	foreign.ID, foreign.UserID, foreign.Node = "remote-volume", "foreign", "other"
+	if err := s.store.CreatePersistentVolume(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	s.runScheduledBackup(ctx, pkg.BackupSchedule{Volume: local.Name})
+	if backend.uploads != 1 || !strings.HasPrefix(backend.keys[0], "volumes/"+local.UserID+"/") {
+		t.Fatalf("scheduler should upload only the local volume; got keys %v", backend.keys)
+	}
 }

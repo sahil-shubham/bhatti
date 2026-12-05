@@ -37,7 +37,7 @@ func (s *Store) CreateSecretGrant(ctx context.Context, g SecretGrant) error {
 		return fmt.Errorf("marshal grant hosts: %w", err)
 	}
 	if g.CreatedAt.IsZero() {
-		g.CreatedAt = time.Now().UTC()
+		g.CreatedAt = now(ctx)
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO secret_grants (id, user_id, secret_name, sandbox_id, hosts_json, placeholder, created_at, expires_at, revoked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

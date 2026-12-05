@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -156,7 +157,9 @@ var snapshotExportCmd = &cobra.Command{
 	Long: `Export a named snapshot as one archive (tar + zstd): its memory, CPU and
 device state, its disks, and its manifest (size, volumes, network policy).
 'bhatti snapshot import' takes it in on another host of the same OS and
-architecture. Secrets and secret grants are not exported.
+architecture. Named secrets and secret grants are not exported, but a memory
+snapshot can still contain credentials in its boot settings or guest state.
+Treat the archive as sensitive. Files saved with --output are private.
 
 The root disk holds only what the sandbox changed; the rest comes from its base
 image, which the archive names by content. The importing host must have that
@@ -213,7 +216,7 @@ func exportSnapshot(name, out string, includeBase bool) (int64, error) {
 	dst := io.Writer(os.Stdout)
 	var f *os.File
 	if out != "" && out != "-" {
-		if f, err = os.Create(out + ".partial"); err != nil {
+		if f, err = os.CreateTemp(filepath.Dir(out), ".bhatti-snapshot-*"); err != nil {
 			return 0, err
 		}
 		dst = f

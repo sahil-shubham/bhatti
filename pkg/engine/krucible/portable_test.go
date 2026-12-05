@@ -363,6 +363,88 @@ func mustNotExist(t *testing.T, path string) {
 	}
 }
 
+func TestSnapshotBootArchiveRoundTrip(t *testing.T) {
+	const boot = "{\n \"env\":{\"API_TOKEN\":\"sensitive\"},\"files\":{\"/etc/app.conf\":{\"content\":\"aGkK\"}},\"init\":\"serve\"\n}\n"
+	src := portableEngine(t, "", "exit 0")
+	dir := filepath.Join(src.cfg.DataDir, "snapshots", "u1", "boot")
+	writeFile(t, filepath.Join(dir, "rootfs.img"), []byte("standalone raw disk"))
+	writeFile(t, filepath.Join(dir, checkpointFile), []byte("checkpoint"))
+	writeFile(t, filepath.Join(dir, memoryFile), []byte("memory"))
+	m := krucibleSnapManifest{Type: "memory", Vcpus: 1, MemMiB: 1, DiskFile: "rootfs.img", DiskFormat: "raw"}
+	if err := writeSnapshotManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("older archive without boot metadata", func(t *testing.T) {
+		dest, imp, err := importArchive(portableEngine(t, "", "exit 0"), exportArchive(t, src, dir, m, false))
+		if err != nil || imp.Type != "memory" {
+			t.Fatalf("import without boot metadata: type %q, %v", imp.Type, err)
+		}
+		mustNotExist(t, filepath.Join(dest, snapshotBootFile))
+	})
+
+	t.Run("boot metadata stays private and unchanged", func(t *testing.T) {
+		writeFile(t, filepath.Join(dir, snapshotBootFile), []byte(boot))
+		archive := exportArchive(t, src, dir, m, false)
+		dest, _, err := importArchive(portableEngine(t, "", "exit 0"), archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dest, snapshotBootFile)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != boot {
+			t.Fatal("boot settings changed in transit")
+		}
+		for p, want := range map[string]os.FileMode{path: 0o600, dest: 0o700} {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != want {
+				t.Fatalf("%s mode = %o, want %o", p, got, want)
+			}
+		}
+
+		// A v3 reader validates the original manifest shape and exact file
+		// sequence, then drains everything after tar EOF for the checksum.
+		zr, err := zstd.NewReader(bytes.NewReader(archive))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer zr.Close()
+		tr := tar.NewReader(zr)
+		if hdr, err := tr.Next(); err != nil || hdr.Name != archiveManifestFile {
+			t.Fatalf("v3 manifest entry: %v, %v", hdr, err)
+		}
+		var legacy struct {
+			Format int
+			Files  []archiveFile
+		}
+		if err := json.NewDecoder(tr).Decode(&legacy); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{checkpointFile, memoryFile, m.DiskFile}
+		if legacy.Format != 3 || len(legacy.Files) != len(want) {
+			t.Fatalf("v3 reader expected format 3 and %v; got format %d and %v", want, legacy.Format, legacy.Files)
+		}
+		for i, name := range want {
+			hdr, err := tr.Next()
+			if err != nil || legacy.Files[i].Name != name || hdr.Name != name || hdr.Typeflag != tar.TypeReg || hdr.Size != legacy.Files[i].Size {
+				t.Fatalf("v3 reader expected %s, found %v, %v", name, hdr, err)
+			}
+		}
+		if hdr, err := tr.Next(); err != io.EOF {
+			t.Fatalf("v3 reader expected tar EOF, got %v, %v", hdr, err)
+		}
+		if _, err := io.Copy(io.Discard, zr); err != nil {
+			t.Fatalf("v3 reader could not drain the zstd stream: %v", err)
+		}
+	})
+}
+
 // TestSnapshotMovesToAnotherHost exports a memory snapshot and imports it on
 // a host that keeps the same base image under another name: every file
 // arrives intact (guest RAM still sparse), the root disk now backs onto that

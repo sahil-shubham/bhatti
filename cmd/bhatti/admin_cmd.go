@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -126,19 +127,32 @@ var adminStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "One-shot system overview",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		st := openLocalStore(cmd.Context())
+		ctx := cmd.Context()
+		dataDir, err := adminDataDir()
+		if err != nil {
+			return err
+		}
+		st, err := store.New(ctx, filepath.Join(dataDir, "state.db"))
+		if err != nil {
+			return err
+		}
 		defer st.Close()
+		node, err := store.NewNodeDB(ctx, dataDir)
+		if err != nil {
+			return err
+		}
+		defer node.Close()
 
 		if isJSON(cmd) {
-			return adminStatusJSON(cmd.Context(), st)
+			return adminStatusJSON(ctx, st, node)
 		}
-		return adminStatusHuman(cmd.Context(), st)
+		return adminStatusHuman(ctx, st, node)
 	},
 }
 
-func adminStatusJSON(ctx context.Context, st *store.Store) error {
-	latest, _ := st.LatestMetricsSnapshot(ctx)
-	sums, _ := st.SumMetricsSnapshots(ctx, time.Time{})
+func adminStatusJSON(ctx context.Context, st *store.Store, node *store.NodeDB) error {
+	latest, _ := node.LatestMetricsSnapshot(ctx)
+	sums, _ := node.SumMetricsSnapshots(ctx, time.Time{})
 	events, _ := st.QueryEvents(ctx, store.EventFilter{Limit: 10})
 	users, _ := st.ListUsers(ctx)
 	sandboxes, _ := st.ListAllSandboxes(ctx)
@@ -153,9 +167,9 @@ func adminStatusJSON(ctx context.Context, st *store.Store) error {
 	return nil
 }
 
-func adminStatusHuman(ctx context.Context, st *store.Store) error {
-	latest, _ := st.LatestMetricsSnapshot(ctx)
-	sums, _ := st.SumMetricsSnapshots(ctx, time.Time{})
+func adminStatusHuman(ctx context.Context, st *store.Store, node *store.NodeDB) error {
+	latest, _ := node.LatestMetricsSnapshot(ctx)
+	sums, _ := node.SumMetricsSnapshots(ctx, time.Time{})
 	users, _ := st.ListUsers(ctx)
 	sandboxes, _ := st.ListAllSandboxes(ctx)
 
@@ -319,8 +333,15 @@ var adminMetricsCmd = &cobra.Command{
 	Use:   "metrics",
 	Short: "Query metrics snapshots",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		st := openLocalStore(cmd.Context())
-		defer st.Close()
+		dataDir, err := adminDataDir()
+		if err != nil {
+			return err
+		}
+		node, err := store.NewNodeDB(cmd.Context(), dataDir)
+		if err != nil {
+			return err
+		}
+		defer node.Close()
 
 		sinceStr, _ := cmd.Flags().GetString("since")
 		since := parseSince(sinceStr)
@@ -328,7 +349,7 @@ var adminMetricsCmd = &cobra.Command{
 			since = time.Now().Add(-1 * time.Hour)
 		}
 
-		snaps, err := st.QueryMetricsSnapshots(cmd.Context(), since, 0)
+		snaps, err := node.QueryMetricsSnapshots(cmd.Context(), since, 0)
 		if err != nil {
 			return err
 		}

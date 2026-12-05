@@ -142,7 +142,6 @@ func TestRecoverSandboxesBackfillsOwnersBeforeStatus(t *testing.T) {
 		{name: "stopped", storedStatus: "stopped", engineStatus: "stopped"},
 		{name: "adopted", storedStatus: "stopped", engineStatus: "running"},
 		{name: "pending", storedStatus: "restart_pending", engineStatus: "stopped"},
-		{name: "creating", storedStatus: "creating", engineStatus: "stopped"},
 		{name: "missing", storedStatus: "running", missing: true},
 		{name: "destroyed", storedStatus: "destroyed", engineStatus: "running"},
 		{name: "anonymous", storedStatus: "running", engineStatus: "running", anonymous: true},

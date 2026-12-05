@@ -35,6 +35,7 @@ var migrations = []migration{
 	{"secret grants unique per sandbox", migrateSecretGrants},
 	{"events cursor index", migrateEventsCursorIndex},
 	{"sandbox events owned", migrateSandboxEventOwners},
+	{"node ownership", migrateNodeOwnership},
 }
 
 // errSchemaNewer marks a database that a newer build has migrated past the
@@ -615,5 +616,14 @@ func migrateSandboxEventOwners(ctx context.Context, tx *sql.Tx) error {
 			WHERE sandbox_id != '' AND user_id != ''
 			GROUP BY sandbox_id HAVING COUNT(DISTINCT user_id) = 1) AS owner
 		WHERE events.user_id = '' AND events.sandbox_id = owner.sandbox_id`,
+	})
+}
+
+func migrateNodeOwnership(ctx context.Context, tx *sql.Tx) error {
+	return execAll(ctx, tx, []string{
+		`ALTER TABLE sandboxes ADD COLUMN node TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE volumes_v2 ADD COLUMN node TEXT NOT NULL DEFAULT ''`,
+		`CREATE INDEX idx_sandboxes_node_status ON sandboxes(node, status)`,
+		`CREATE INDEX idx_volumes_v2_node_status ON volumes_v2(node, status)`,
 	})
 }

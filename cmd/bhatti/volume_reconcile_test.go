@@ -49,7 +49,7 @@ func TestReconcileOrphanedVolumeFilesKeepsRecordedVolumeOnAttachmentError(t *tes
 	if err := os.WriteFile(orphan, []byte("orphan"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reconcileOrphanedVolumeFiles(t.Context(), dir, st)
+	reconcileOrphanedVolumeFiles(t.Context(), dir, "self", st)
 	if _, err := os.Stat(file); err != nil {
 		t.Fatalf("recorded volume deleted after attachment scan failure: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestReconcileOrphanedVolumeFilesKeepsFilesOnDatabaseError(t *testing.T) {
 	if _, err := db.Exec(`DROP TABLE volumes_v2`); err != nil {
 		t.Fatal(err)
 	}
-	reconcileOrphanedVolumeFiles(t.Context(), dir, st)
+	reconcileOrphanedVolumeFiles(t.Context(), dir, "self", st)
 	if _, err := os.Stat(file); err != nil {
 		t.Fatalf("volume deleted when database query failed: %v", err)
 	}

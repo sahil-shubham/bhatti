@@ -16,14 +16,14 @@ type SecretRecord struct {
 // User is an authenticated API user.
 
 func (s *Store) SetSecret(ctx context.Context, userID, name string, encrypted []byte) error {
-	now := time.Now()
+	at := now(ctx)
 	_, err := s.db.ExecContext(
 		ctx, `INSERT INTO secrets (user_id, name, value_encrypted, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(user_id, name) DO UPDATE SET
 		     value_encrypted = excluded.value_encrypted,
 		     updated_at = excluded.updated_at`,
-		userID, name, encrypted, now, now)
+		userID, name, encrypted, at, at)
 	return err
 }
 

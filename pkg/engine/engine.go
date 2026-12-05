@@ -38,6 +38,20 @@ var ErrNetworkFull = errors.New("owner's sandbox network is full")
 // as `snapshot "<name>" already exists`.
 var ErrSnapshotExists = errors.New("already exists")
 
+type reservedEngineIDKey struct{}
+
+// WithReservedEngineID binds the engine's durable VM identity to the
+// server's reservation before any helper can be launched. Fork and resume
+// carry it through to the same create path.
+func WithReservedEngineID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, reservedEngineIDKey{}, id)
+}
+
+func ReservedEngineID(ctx context.Context) string {
+	id, _ := ctx.Value(reservedEngineIDKey{}).(string)
+	return id
+}
+
 // GuestAgentCapabilities is optional. Engines without guest capability
 // discovery do not claim support for credential-substitution grants.
 type GuestAgentCapabilities interface {

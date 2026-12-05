@@ -50,7 +50,7 @@ func setupPublicProxy(t *testing.T) (*Server, *mockEngine, *httptest.Server) {
 // Returns the store sandbox and engine ID.
 func publishSandbox(t *testing.T, srv *Server, eng *mockEngine, name, alias string, port int) (store.Sandbox, string) {
 	t.Helper()
-	info, err := eng.Create(nil, engine.SandboxSpec{Name: name})
+	info, err := eng.Create(t.Context(), engine.SandboxSpec{Name: name})
 	if err != nil {
 		t.Fatal(err)
 	}

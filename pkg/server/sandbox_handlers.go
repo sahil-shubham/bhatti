@@ -62,21 +62,6 @@ type createFileReq struct {
 	Mode      string `json:"mode,omitempty"` // default "0644"
 }
 
-// checkSandboxQuota answers the request and returns false when user may not add
-// a sandbox. A failed count refuses: read as 0, it would skip the limit.
-func (s *Server) checkSandboxQuota(w http.ResponseWriter, r *http.Request, user *store.User) bool {
-	count, err := s.store.CountUserSandboxes(r.Context(), user.ID)
-	if err != nil {
-		errRespInternal(w, r, "count sandboxes failed", err)
-		return false
-	}
-	if count >= user.MaxSandboxes {
-		errRespCode(w, http.StatusTooManyRequests, codeQuotaExceeded, fmt.Sprintf("sandbox limit reached (%d/%d)", count, user.MaxSandboxes))
-		return false
-	}
-	return true
-}
-
 // checkSandboxSize answers 400 and returns false when a sandbox of this size
 // is over user's per-sandbox caps. Create and snapshot resume both ask, so the
 // limits and their messages are one thing.
@@ -445,16 +430,12 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Idempotent create: if a non-destroyed sandbox with this name already
-	// exists, return it with 200 instead of 409. This eliminates the
-	// TOCTOU race where two concurrent creates both pass a check, both
-	// boot VMs, and one wastes ~3.5s. Callers (e.g. karkhana) no longer
-	// need list→filter→create dance.
+	// Explicit retries get the committed sandbox before validating it as
+	// a new boot (the request may name an image or source now gone).
 	if spec.Name != "" {
 		existing, err := s.store.GetActiveSandboxByName(r.Context(), user.ID, spec.Name)
 		if err == nil {
-			w.Header().Set("X-Bhatti-Existing", "true")
-			writeJSON(w, 200, existing)
+			existingSandboxResponse(w, existing)
 			return
 		}
 	}
@@ -503,10 +484,34 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 
 	handlerPhase("spec_built")
 
-	// Generate a sandbox ID for volume attachment tracking (before engine.Create)
 	sbID := genID()
+	sb := store.Sandbox{
+		ID: sbID, Name: spec.Name, TemplateID: templateID, EngineID: genID(),
+		CreatedBy: user.ID, Node: s.nodeName, KeepHot: req.KeepHot,
+		CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB,
+		Image: spec.Image, Labels: req.Labels, HasInit: spec.Init != "",
+	}
+	if sb.Image == "" {
+		sb.Image = "minimal"
+	}
+	if src != nil {
+		sb.NetPolicy, sb.HasInit = src.NetPolicy, src.HasInit
+	} else if b, err := json.Marshal(req.NetPolicy); err == nil {
+		sb.NetPolicy = b
+	}
+	if !s.reserveSandbox(w, r, &sb, true) {
+		return
+	}
+	var info engine.SandboxInfo
+	committed := false
+	defer func() {
+		if !committed {
+			s.releaseSandbox(r.Context(), sbID, info.EngineID)
+		}
+	}()
 
-	// v0.3: Resolve persistent volumes — reserve in store before VM boots
+	// Attachments can now be recorded against a real row even while the
+	// engine is booting. ReleaseSandbox cleans them up if boot fails.
 	var resolvedVolumes []engine.ResolvedVolume
 	if len(spec.PersistentVolumes) > 0 {
 		for _, vol := range spec.PersistentVolumes {
@@ -527,7 +532,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 				volPath := filepath.Join(volDir, vol.Name+".ext4")
 
 				storeVol := store.PersistentVolume{
-					ID: genID(), UserID: user.ID,
+					ID: genID(), UserID: user.ID, Node: s.nodeName,
 					Name: vol.Name, SizeMB: vol.SizeMB, FilePath: volPath,
 					Status: "creating", CreatedAt: time.Now(),
 				}
@@ -564,7 +569,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 			// and any journal repair. A backup clone and new RW attachment
 			// take this same gate; neither may overlap e2fsck.
 			if vol.ReadOnly {
-				unlock := s.store.LockPersistentVolumeAttachments(user.ID, vol.Name)
+				unlock := s.lockVolumeAttachments(user.ID, vol.Name)
 				var checkErr error
 				existing, checkErr = s.store.GetPersistentVolume(r.Context(), user.ID, vol.Name)
 				if checkErr == nil && existing.FilePath != "" {
@@ -583,18 +588,14 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 						checkErr = fmt.Errorf("volume %q has a dirty journal and existing attachments — detach all and retry", vol.Name)
 					}
 				}
-				unlock() // AttachPersistentVolume acquires the gate itself.
+				unlock() // The attachment takes the gate again below.
 				if checkErr != nil {
-					s.store.DetachAllPersistentVolumesForSandbox(detached(r.Context()), sbID)
 					errResp(w, 409, checkErr.Error())
 					return
 				}
 			}
 
-			// Attach (store transaction handles concurrency — re-checks under lock)
-			if err := s.store.AttachPersistentVolume(r.Context(), user.ID, vol.Name, sbID, vol.Mount, vol.ReadOnly); err != nil {
-				// Rollback previously attached volumes
-				s.store.DetachAllPersistentVolumesForSandbox(detached(r.Context()), sbID)
+			if err := s.attachPersistentVolume(r.Context(), user.ID, vol.Name, sbID, vol.Mount, vol.ReadOnly); err != nil {
 				errResp(w, 409, err.Error())
 				return
 			}
@@ -612,12 +613,12 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 
 	handlerPhase("volumes_resolved")
 	handlerPhase("engine_create_start")
-	var info engine.SandboxInfo
+	bootCtx := engine.WithReservedEngineID(r.Context(), sb.EngineID)
 	var err error
 	var grants []store.SecretGrant // the sandbox's own at boot, or a fork's inherited ones
 	if src != nil {
 		// Fork: clone a running sandbox (memory copy) instead of a fresh boot.
-		info, err = forker.Fork(r.Context(), src.EngineID, spec.Name)
+		info, err = forker.Fork(bootCtx, src.EngineID, spec.Name)
 	} else {
 		// netd names the guest by our ID, so a grant minted now resolves
 		// from the guest's first request. A sandbox with a network gets its
@@ -638,7 +639,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err == nil {
-			info, err = s.engine.Create(r.Context(), spec)
+			info, err = s.engine.Create(bootCtx, spec)
 		}
 	}
 	handlerPhase("engine_create_done")
@@ -649,78 +650,22 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 				Meta: map[string]any{"operation": "fork", "new_sandbox": spec.Name, "error": err.Error()},
 			})
 		}
-		// Rollback persistent volume attachments on engine failure
-		if len(resolvedVolumes) > 0 {
-			s.store.DetachAllPersistentVolumesForSandbox(detached(r.Context()), sbID)
-		}
-		s.discardSubstitution(r.Context(), sbID)
 		errRespInternal(w, r, "sandbox create failed", err)
 		return
 	}
 
-	// Resolve image name for storage
-	imageName := spec.Image
-	if imageName == "" {
-		imageName = "minimal"
+	for _, v := range volumes {
+		s.store.AttachVolume(detached(r.Context()), sbID, v.Name, v.Target, v.ReadOnly)
 	}
-
-	sb := store.Sandbox{
-		ID:         sbID,
-		Name:       spec.Name,
-		TemplateID: templateID,
-		EngineID:   info.EngineID,
-		Status:     info.Status,
-		IP:         info.IP,
-		EngineMeta: json.RawMessage("{}"),
-		CreatedBy:  user.ID,
-		CreatedAt:  time.Now(),
-		KeepHot:    req.KeepHot,
-		HasInit:    spec.Init != "",
-		CPUs:       spec.CPUs,
-		MemoryMB:   spec.MemoryMB,
-		DiskSizeMB: spec.DiskSizeMB,
-		Image:      imageName,
-		Labels:     req.Labels,
-	}
-	// The egress policy the sandbox runs under, for checking grants made
-	// later: a fork keeps its source's.
-	if src != nil {
-		sb.NetPolicy = src.NetPolicy
-		sb.HasInit = src.HasInit // the fork carries its source's boot config
-	} else if b, merr := json.Marshal(req.NetPolicy); merr == nil {
-		sb.NetPolicy = b
-	}
-	if err := s.store.CreateSandbox(detached(r.Context()), sb); err != nil {
-		s.discardSubstitution(r.Context(), sbID)
-		// A taken name → name race. Another concurrent request won the
-		// insert. Destroy the VM we just booted and return the winner's
-		// sandbox.
-		if errors.Is(err, store.ErrConflict) && spec.Name != "" {
-			s.engine.Destroy(r.Context(), info.EngineID)
-			if len(resolvedVolumes) > 0 {
-				s.store.DetachAllPersistentVolumesForSandbox(detached(r.Context()), sbID)
-			}
-			existing, lookupErr := s.store.GetActiveSandboxByName(r.Context(), user.ID, spec.Name)
-			if lookupErr == nil {
-				w.Header().Set("X-Bhatti-Existing", "true")
-				writeJSON(w, 200, existing)
-				return
-			}
-		}
-		s.engine.Destroy(r.Context(), info.EngineID)
-		if len(resolvedVolumes) > 0 {
-			s.store.DetachAllPersistentVolumesForSandbox(detached(r.Context()), sbID)
-		}
+	sb.EngineID, sb.Status, sb.IP = info.EngineID, info.Status, info.IP
+	sb.EngineMeta = json.RawMessage("{}")
+	if err := s.store.CommitSandbox(detached(r.Context()), &sb); err != nil {
 		errRespInternal(w, r, "store sandbox failed", err)
 		return
 	}
+	committed = true
 	if src != nil {
 		grants = s.inheritFromSandbox(r.Context(), user.ID, src, sb)
-	}
-
-	// Record volume attachments
-	for _, v := range volumes {
-		s.store.AttachVolume(r.Context(), sbID, v.Name, v.Target, v.ReadOnly)
 	}
 
 	handlerPhase("db_store_done")
@@ -732,7 +677,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		Type: "sandbox.created", UserID: user.ID, SandboxID: sb.ID,
 		Meta: map[string]any{
 			"name": sb.Name, "cpus": spec.CPUs, "memory_mb": spec.MemoryMB,
-			"image": spec.Image, "template_id": templateID,
+			"image": sb.Image, "template_id": templateID,
 			"keep_hot": req.KeepHot,
 		},
 	})
@@ -764,9 +709,11 @@ func (s *Server) handleSandboxGet(w http.ResponseWriter, r *http.Request) {
 	// the primary key, so a name would silently update zero rows.
 	info, err := s.engine.Status(r.Context(), sb.EngineID)
 	if err == nil {
+		if info.Status != sb.Status {
+			s.store.UpdateSandboxStatus(detached(r.Context()), sb.ID, info.Status)
+		}
 		sb.Status = info.Status
 		sb.IP = info.IP
-		s.store.UpdateSandboxStatus(detached(r.Context()), sb.ID, info.Status)
 	}
 	writeJSON(w, 200, sb)
 }

@@ -96,7 +96,9 @@ type ThermalConfig struct {
 type Server struct {
 	engine      engine.Engine
 	store       *store.Store
-	dataDir     string   // path to data directory (for age.key)
+	dataDir     string // path to data directory (for age.key)
+	nodeName    string
+	admission   pkg.AdmissionConfig
 	mountRoots  []string // configured roots for live host-directory binds; nil disables mounts
 	configPath  string   // primary loaded server config, for diagnostics
 	configPaths []string // all files read by the daemon, protected from live mounts
@@ -122,6 +124,9 @@ type Server struct {
 	imageMu     sync.Mutex
 	imageGates  map[imageName]*imageGate
 	onImageLock func(string, string) // optional test hook, before acquiring the name gate
+
+	volumeGateMu sync.Mutex
+	volumeGates  map[volumeName]*volumeAttachmentGate
 
 	// Live WebSocket tunnels, closed on Destroy even when the guest engine
 	// leaves established streams open. No host listeners are created.
@@ -402,6 +407,14 @@ func WithRateLimits(limits pkg.RateLimits) ServerOption {
 	return func(s *Server) { s.limiter = newRateLimiter(limits) }
 }
 
+func WithNodeName(name string) ServerOption {
+	return func(s *Server) { s.nodeName = name }
+}
+
+func WithAdmission(limits pkg.AdmissionConfig) ServerOption {
+	return func(s *Server) { s.admission = limits }
+}
+
 // WithBackupBackend sets the S3-compatible backup backend.
 func WithBackupBackend(b backup.Backend) ServerOption {
 	return func(s *Server) { s.backupBackend = b }
@@ -565,7 +578,7 @@ func (s *Server) Shutdown(sig string) {
 func (s *Server) RecoverSandboxes(ctx context.Context) {
 	initOf, _ := s.engine.(interface{ HasInit(id string) (bool, bool) })
 	ownerOf, _ := s.engine.(interface{ RecoverOwner(id, userID string) error })
-	sandboxes, err := s.store.ListAllSandboxes(ctx)
+	sandboxes, err := s.store.ListNodeSandboxes(ctx, s.nodeName)
 	if err != nil {
 		slog.Warn("recover sandboxes: list", "error", err)
 		return
@@ -652,26 +665,21 @@ func (s *Server) StartBackupScheduler(schedules []pkg.BackupSchedule) {
 }
 
 func (s *Server) runScheduledBackup(ctx context.Context, sched pkg.BackupSchedule) {
-	// Find the volume owner by scanning all users' volumes.
-	// Scheduled backups are admin-configured, so we search across users.
-	users, err := s.store.ListUsers(ctx)
+	volumes, err := s.store.ListNodeVolumesByName(ctx, s.nodeName, sched.Volume)
 	if err != nil {
-		slog.Error("scheduled backup: list users", "error", err)
+		slog.Error("volume.backup.list_failed", "volume", sched.Volume, "error", err)
 		return
 	}
-	for _, user := range users {
-		vol, err := s.store.GetPersistentVolume(ctx, user.ID, sched.Volume)
-		if err != nil {
-			continue
-		}
+	for i := range volumes {
+		vol := &volumes[i]
 		backupCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-		result, err := s.performVolumeBackup(backupCtx, &user, vol)
+		result, err := s.performVolumeBackup(backupCtx, vol)
 		cancel()
 		if err != nil {
 			slog.Error("scheduled backup failed",
-				"volume", sched.Volume, "user", user.ID, "error", err)
+				"volume", sched.Volume, "user", vol.UserID, "error", err)
 			s.RecordEvent(store.Event{
-				Type: "volume.backup_failed", UserID: user.ID,
+				Type: "volume.backup_failed", UserID: vol.UserID,
 				Meta: map[string]any{"name": sched.Volume, "error": err.Error()},
 			})
 			continue
@@ -681,7 +689,7 @@ func (s *Server) runScheduledBackup(ctx context.Context, sched pkg.BackupSchedul
 
 		// Apply retention
 		if sched.Retention > 0 {
-			old, err := s.store.OldestVolumeBackups(ctx, user.ID, sched.Volume, sched.Retention)
+			old, err := s.store.OldestVolumeBackups(ctx, vol.UserID, sched.Volume, sched.Retention)
 			if err != nil {
 				slog.Warn("retention query failed", "error", err)
 				continue
@@ -690,7 +698,7 @@ func (s *Server) runScheduledBackup(ctx context.Context, sched pkg.BackupSchedul
 				if err := s.backupBackend.Delete(ctx, b.S3Key); err != nil {
 					slog.Warn("retention delete from s3 failed", "key", b.S3Key, "error", err)
 				}
-				s.store.DeleteVolumeBackup(ctx, user.ID, b.ID)
+				s.store.DeleteVolumeBackup(ctx, vol.UserID, b.ID)
 				slog.Info("retention: deleted old backup", "backup_id", b.ID, "volume", sched.Volume)
 			}
 		}
@@ -756,7 +764,7 @@ func (s *Server) StartThermalManager(cfg ThermalConfig) error {
 }
 
 func (s *Server) runThermalCycle(te ThermalEngine, cfg ThermalConfig) {
-	sandboxes, err := s.store.ListAllSandboxes(s.ctx)
+	sandboxes, err := s.store.ListNodeSandboxes(s.ctx, s.nodeName)
 	if err != nil {
 		return
 	}
@@ -1017,7 +1025,7 @@ func (s *Server) ensureHot(ctx context.Context, engineID string) error {
 	// After a successful wake, update store status if it was stale.
 	// This handles: cold→hot (store said "stopped"),
 	// and unknown→hot (store said "unknown" but VM was still alive).
-	if sb, err := s.store.GetSandboxByEngineID(ctx, engineID); err == nil {
+	if sb, err := s.store.GetNodeSandboxByEngineID(ctx, s.nodeName, engineID); err == nil {
 		if sb.Status != "running" {
 			slog.Info("sandbox recovered",
 				"sandbox", sb.Name, "from_status", sb.Status)
@@ -1118,7 +1126,8 @@ const (
 	codeRateLimited = "rate_limited"
 	// codeQuotaExceeded: the owner is at a limit; waiting doesn't help, freeing
 	// or raising it does.
-	codeQuotaExceeded = "quota_exceeded"
+	codeQuotaExceeded       = "quota_exceeded"
+	codeCapacityUnavailable = "capacity_unavailable"
 )
 
 // errRespCode is errResp with a machine-readable code.

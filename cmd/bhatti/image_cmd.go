@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sahil-shubham/bhatti/pkg/server"
 	"github.com/spf13/cobra"
 )
 
@@ -378,25 +379,25 @@ func init() {
 
 var imageShareCmd = &cobra.Command{
 	Use:   "share <image-name>",
-	Short: "Share an image with other users (requires DB access)",
+	Short: "Share an image with other users on the server",
 	Example: `  sudo bhatti image share spc-golden --user kowshik --user sumo
   sudo bhatti image share spc-golden --list`,
 	Args: exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		st := openLocalStore(cmd.Context())
-		defer st.Close()
-
 		imageName := args[0]
 		listShares, _ := cmd.Flags().GetBool("list")
 		users, _ := cmd.Flags().GetStringSlice("user")
 
-		img, err := st.GetImageByName(cmd.Context(), imageName)
-		if err != nil {
-			return err
-		}
-
 		if listShares {
-			shares, _ := st.ListImageShares(cmd.Context(), img.ID)
+			var shares []string
+			path := "/_local/image-shares?name=" + url.QueryEscape(imageName)
+			if err := callLocalAdmin(cmd, http.MethodGet, path, nil, &shares, func(a server.LocalAdmin) error {
+				var err error
+				shares, err = a.ListImageShares(cmd.Context(), imageName)
+				return err
+			}); err != nil {
+				return err
+			}
 			if len(shares) == 0 {
 				fmt.Printf("%s: not shared\n", imageName)
 			} else {
@@ -409,14 +410,11 @@ var imageShareCmd = &cobra.Command{
 			return fmt.Errorf("--user required (or use --list)")
 		}
 
-		for _, userName := range users {
-			user, err := st.GetUserByName(cmd.Context(), userName)
-			if err != nil {
-				return err
-			}
-			if err := st.ShareImage(cmd.Context(), img.ID, user.ID); err != nil {
-				return fmt.Errorf("share with %q: %w", userName, err)
-			}
+		req := server.LocalImageShare{Name: imageName, Users: users}
+		if err := callLocalAdmin(cmd, http.MethodPost, "/_local/image-shares", req, nil, func(a server.LocalAdmin) error {
+			return a.UpdateImageShares(cmd.Context(), req, true)
+		}); err != nil {
+			return err
 		}
 		fmt.Printf("shared %q with: %s\n", imageName, strings.Join(users, ", "))
 		return nil
@@ -425,13 +423,10 @@ var imageShareCmd = &cobra.Command{
 
 var imageUnshareCmd = &cobra.Command{
 	Use:   "unshare <image-name>",
-	Short: "Revoke image access from users (requires DB access)",
+	Short: "Revoke image access from users on the server",
 	Example: `  sudo bhatti image unshare spc-golden --user sumo`,
 	Args: exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		st := openLocalStore(cmd.Context())
-		defer st.Close()
-
 		imageName := args[0]
 		users, _ := cmd.Flags().GetStringSlice("user")
 
@@ -439,17 +434,11 @@ var imageUnshareCmd = &cobra.Command{
 			return fmt.Errorf("--user required")
 		}
 
-		img, err := st.GetImageByName(cmd.Context(), imageName)
-		if err != nil {
+		req := server.LocalImageShare{Name: imageName, Users: users}
+		if err := callLocalAdmin(cmd, http.MethodDelete, "/_local/image-shares", req, nil, func(a server.LocalAdmin) error {
+			return a.UpdateImageShares(cmd.Context(), req, false)
+		}); err != nil {
 			return err
-		}
-
-		for _, userName := range users {
-			user, err := st.GetUserByName(cmd.Context(), userName)
-			if err != nil {
-				return err
-			}
-			st.UnshareImage(cmd.Context(), img.ID, user.ID)
 		}
 		fmt.Printf("unshared %q from: %s\n", imageName, strings.Join(users, ", "))
 		return nil

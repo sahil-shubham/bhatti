@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"strings"
-	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -16,14 +15,6 @@ import (
 // Store wraps SQLite operations.
 type Store struct {
 	db *sql.DB
-
-	volumeGateMu sync.Mutex
-	volumeGates  map[string]*volumeAttachmentGate
-}
-
-type volumeAttachmentGate struct {
-	mu   sync.Mutex
-	refs int
 }
 
 // New opens (or creates) the SQLite database and brings its schema up to date
@@ -35,6 +26,14 @@ func New(ctx context.Context, dbPath string) (*Store, error) {
 
 // open is New with the ladder to climb passed in, so a test can climb another.
 func open(ctx context.Context, dbPath string, ladder []migration) (*Store, error) {
+	db, err := openSQLite(ctx, dbPath, ladder)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func openSQLite(ctx context.Context, dbPath string, ladder []migration) (*sql.DB, error) {
 	if err := restrictDBFiles(dbPath); err != nil {
 		return nil, err
 	}
@@ -64,7 +63,7 @@ func open(ctx context.Context, dbPath string, ladder []migration) (*Store, error
 		return nil, err
 	}
 	ok = true
-	return &Store{db: db}, nil
+	return db, nil
 }
 
 // restrictDBFiles makes the database owner-only before SQLite opens it. It

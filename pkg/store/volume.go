@@ -25,6 +25,7 @@ type PersistentVolume struct {
 	ID          string             `json:"id"`
 	UserID      string             `json:"user_id"`
 	Name        string             `json:"name"`
+	Node        string             `json:"-"`
 	SizeMB      int                `json:"size_mb"`
 	Status      string             `json:"status"` // "creating" or "ready"
 	FilePath    string             `json:"-"`
@@ -54,7 +55,7 @@ type VolumeAttachment struct {
 func (s *Store) CreateVolume(ctx context.Context, name string) error {
 	_, err := s.db.ExecContext(
 		ctx, `INSERT OR IGNORE INTO volumes (name, created_at) VALUES (?, ?)`,
-		name, time.Now(),
+		name, now(ctx),
 	)
 	return err
 }
@@ -90,8 +91,14 @@ func (s *Store) ListVolumes(ctx context.Context) ([]Volume, error) {
 
 // DeleteVolume removes a volume record. Fails if any sandbox is using it.
 func (s *Store) DeleteVolume(ctx context.Context, name string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandbox_volumes WHERE volume_name = ?`, name).Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandbox_volumes WHERE volume_name = ?`, name).Scan(&count); err != nil {
 		return fmt.Errorf("store: count volume mounts: %w", err)
 	}
 	if count < 0 {
@@ -100,7 +107,7 @@ func (s *Store) DeleteVolume(ctx context.Context, name string) error {
 	if count > 0 {
 		return wrap(ErrInUse, "volume %q is in use by %d sandbox(es)", name, count)
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM volumes WHERE name = ?`, name)
+	res, err := tx.ExecContext(ctx, `DELETE FROM volumes WHERE name = ?`, name)
 	if err != nil {
 		return err
 	}
@@ -108,7 +115,7 @@ func (s *Store) DeleteVolume(ctx context.Context, name string) error {
 	if n == 0 {
 		return wrap(ErrNotFound, "volume %q not found", name)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // AttachVolume records a volume mount for a sandbox.
@@ -157,26 +164,42 @@ func (s *Store) DetachVolumes(ctx context.Context, sandboxID string) error {
 // user already holds is ErrConflict.
 func (s *Store) CreatePersistentVolume(ctx context.Context, v PersistentVolume) error {
 	_, err := s.db.ExecContext(
-		ctx, `INSERT INTO volumes_v2 (id, user_id, name, size_mb, file_path, status, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		v.ID, v.UserID, v.Name, v.SizeMB, v.FilePath, v.Status, v.CreatedAt,
+		ctx, `INSERT INTO volumes_v2 (id, user_id, name, size_mb, file_path, status, created_at, node)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		v.ID, v.UserID, v.Name, v.SizeMB, v.FilePath, v.Status, v.CreatedAt, v.Node,
 	)
 	return classify(err)
 }
 
+const persistentVolumeCols = `id, user_id, name, size_mb, file_path, status, created_at, node`
+
+func scanPersistentVolume(row scanner, v *PersistentVolume) error {
+	return row.Scan(&v.ID, &v.UserID, &v.Name, &v.SizeMB, &v.FilePath, &v.Status, &v.CreatedAt, &v.Node)
+}
+
 // GetPersistentVolume retrieves a persistent volume by user and name, including attachments.
 func (s *Store) GetPersistentVolume(ctx context.Context, userID, name string) (*PersistentVolume, error) {
+	return s.getPersistentVolume(ctx, userID, name, true)
+}
+
+// InspectPersistentVolume does not disclose a sandbox that has not committed.
+// Attachment checks and backups still need to see it to protect the disk.
+func (s *Store) InspectPersistentVolume(ctx context.Context, userID, name string) (*PersistentVolume, error) {
+	return s.getPersistentVolume(ctx, userID, name, false)
+}
+
+func (s *Store) getPersistentVolume(ctx context.Context, userID, name string, includeReservations bool) (*PersistentVolume, error) {
 	var v PersistentVolume
-	err := s.db.QueryRowContext(
-		ctx, `SELECT id, user_id, name, size_mb, file_path, status, created_at
-		 FROM volumes_v2 WHERE user_id = ? AND name = ?`, userID, name).Scan(
-		&v.ID, &v.UserID, &v.Name, &v.SizeMB, &v.FilePath, &v.Status, &v.CreatedAt,
-	)
+	err := scanPersistentVolume(s.db.QueryRowContext(ctx,
+		`SELECT `+persistentVolumeCols+` FROM volumes_v2 WHERE user_id = ? AND name = ?`, userID, name), &v)
 	if err != nil {
 		return nil, noRows(err, "volume %q not found", name)
 	}
-	rows, err := s.db.QueryContext(
-		ctx, `SELECT sandbox_id, mount, read_only FROM volume_attachments WHERE volume_id = ?`, v.ID)
+	query := `SELECT sandbox_id, mount, read_only FROM volume_attachments WHERE volume_id = ?`
+	if !includeReservations {
+		query += ` AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE id = volume_attachments.sandbox_id AND status = 'creating')`
+	}
+	rows, err := s.db.QueryContext(ctx, query, v.ID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list volume attachments: %w", err)
 	}
@@ -196,11 +219,13 @@ func (s *Store) GetPersistentVolume(ctx context.Context, userID, name string) (*
 	return &v, nil
 }
 
-// PersistentVolumeExists checks only the volume row; attachment scan failures
-// must never make startup mistake an existing volume file for an orphan.
-func (s *Store) PersistentVolumeExists(ctx context.Context, userID, name string) (bool, error) {
+// IsRecordedVolumeFile skips attachment reads, so a bad attachment cannot
+// make cleanup delete a volume. Keep a foreign owner's recorded path too:
+// a same-name foreign row with a different path does not own this file.
+func (s *Store) IsRecordedVolumeFile(ctx context.Context, node, userID, name, filePath string) (bool, error) {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM volumes_v2 WHERE user_id = ? AND name = ?`, userID, name).Scan(&one)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM volumes_v2
+		WHERE user_id = ? AND name = ? AND (node IN ('', ?) OR file_path = ?)`, userID, name, node, filePath).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -212,9 +237,16 @@ func (s *Store) PersistentVolumeExists(ctx context.Context, userID, name string)
 
 // ListPersistentVolumes returns all persistent volumes for a user.
 func (s *Store) ListPersistentVolumes(ctx context.Context, userID string) ([]PersistentVolume, error) {
-	rows, err := s.db.QueryContext(
-		ctx, `SELECT id, user_id, name, size_mb, file_path, status, created_at
-		 FROM volumes_v2 WHERE user_id = ? ORDER BY created_at DESC`, userID)
+	return s.listPersistentVolumes(ctx, `WHERE user_id = ?`, userID)
+}
+
+func (s *Store) ListNodeVolumesByName(ctx context.Context, node, name string) ([]PersistentVolume, error) {
+	return s.listPersistentVolumes(ctx, `WHERE node IN ('', ?) AND name = ?
+		AND EXISTS (SELECT 1 FROM users WHERE id = volumes_v2.user_id)`, node, name)
+}
+
+func (s *Store) listPersistentVolumes(ctx context.Context, where string, args ...any) ([]PersistentVolume, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+persistentVolumeCols+` FROM volumes_v2 `+where+` ORDER BY created_at DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +254,7 @@ func (s *Store) ListPersistentVolumes(ctx context.Context, userID string) ([]Per
 	var out []PersistentVolume
 	for rows.Next() {
 		var v PersistentVolume
-		if err := rows.Scan(&v.ID, &v.UserID, &v.Name, &v.SizeMB, &v.FilePath, &v.Status, &v.CreatedAt); err != nil {
+		if err := scanPersistentVolume(rows, &v); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -262,41 +294,8 @@ func (s *Store) DeletePersistentVolume(ctx context.Context, userID, name string)
 	return tx.Commit()
 }
 
-// LockPersistentVolumeAttachments prevents a new guest from attaching while
-// the caller reads attachment rows and clones the volume. It is per volume,
-// not a SQLite write transaction held over a potentially long file copy. It
-// takes no context because it waits on an in-process lock, never on the
-// database.
-func (s *Store) LockPersistentVolumeAttachments(userID, name string) func() {
-	key := userID + "\x00" + name
-	s.volumeGateMu.Lock()
-	if s.volumeGates == nil {
-		s.volumeGates = make(map[string]*volumeAttachmentGate)
-	}
-	gate := s.volumeGates[key]
-	if gate == nil {
-		gate = &volumeAttachmentGate{}
-		s.volumeGates[key] = gate
-	}
-	gate.refs++
-	s.volumeGateMu.Unlock()
-
-	gate.mu.Lock()
-	return func() {
-		gate.mu.Unlock()
-		s.volumeGateMu.Lock()
-		gate.refs--
-		if gate.refs == 0 {
-			delete(s.volumeGates, key)
-		}
-		s.volumeGateMu.Unlock()
-	}
-}
-
 // AttachPersistentVolume attaches a persistent volume to a sandbox with concurrency checks.
 func (s *Store) AttachPersistentVolume(ctx context.Context, userID, name, sandboxID, mount string, readOnly bool) error {
-	unlock := s.LockPersistentVolumeAttachments(userID, name)
-	defer unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -341,8 +340,8 @@ func (s *Store) AttachPersistentVolume(ctx context.Context, userID, name, sandbo
 		ro = 1
 	}
 	_, err = tx.ExecContext(
-		ctx, `INSERT INTO volume_attachments (volume_id, sandbox_id, mount, read_only) VALUES (?, ?, ?, ?)`,
-		volID, sandboxID, mount, ro)
+		ctx, `INSERT INTO volume_attachments (volume_id, sandbox_id, mount, read_only, attached_at) VALUES (?, ?, ?, ?, ?)`,
+		volID, sandboxID, mount, ro, now(ctx).Format(time.DateTime))
 	if err != nil {
 		return classify(err)
 	}
@@ -351,16 +350,24 @@ func (s *Store) AttachPersistentVolume(ctx context.Context, userID, name, sandbo
 
 // DetachPersistentVolume removes a specific volume attachment.
 func (s *Store) DetachPersistentVolume(ctx context.Context, userID, name, sandboxID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	var volID string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM volumes_v2 WHERE user_id = ? AND name = ?`,
+	err = tx.QueryRowContext(ctx, `SELECT id FROM volumes_v2 WHERE user_id = ? AND name = ?`,
 		userID, name).Scan(&volID)
 	if err != nil {
 		return noRows(err, "volume %q not found", name)
 	}
-	_, err = s.db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx, `DELETE FROM volume_attachments WHERE volume_id = ? AND sandbox_id = ?`,
-		volID, sandboxID)
-	return err
+		volID, sandboxID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DetachAllPersistentVolumesForSandbox removes all persistent volume attachments for a sandbox.
@@ -411,15 +418,13 @@ func (s *Store) AttachedPersistentVolumesForSandbox(ctx context.Context, sandbox
 	return out, rows.Err()
 }
 
-// DetachOrphanedPersistentVolumes removes attachments for destroyed/missing sandboxes.
-func (s *Store) DetachOrphanedPersistentVolumes(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM volume_attachments
-		WHERE sandbox_id IN (
-			SELECT va.sandbox_id FROM volume_attachments va
-			LEFT JOIN sandboxes s ON va.sandbox_id = s.id
-			WHERE s.id IS NULL
-			   OR s.status IN ('destroyed', 'unknown')
-		)`)
+// DetachOrphanedPersistentVolumes cleans attachments to this node's volumes.
+func (s *Store) DetachOrphanedPersistentVolumes(ctx context.Context, node string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM volume_attachments AS a
+		WHERE EXISTS (SELECT 1 FROM volumes_v2 AS v WHERE v.id = a.volume_id AND v.node IN ('', ?))
+		AND NOT EXISTS (
+			SELECT 1 FROM sandboxes AS s WHERE s.id = a.sandbox_id AND s.status NOT IN ('destroyed', 'unknown')
+		)`, node)
 	if err != nil {
 		return 0, err
 	}

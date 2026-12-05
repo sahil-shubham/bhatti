@@ -1,10 +1,10 @@
 package krucible
 
 // Moving named snapshots between hosts. ExportSnapshot writes a snapshot
-// directory as one zstd-compressed tar; ImportSnapshot unpacks it on another
+// directory as one zstd-compressed archive; ImportSnapshot unpacks it on another
 // host of the same OS and architecture, after checking that host can run it.
 //
-// The archive holds, in order:
+// The main tar holds, in order:
 //
 //	bhatti-snapshot.json  the archive manifest (archiveManifest)
 //	checkpoint.bin        memory snapshots: VM state, checked against this
@@ -27,6 +27,11 @@ package krucible
 // Every disk dependency and format is recorded in the archive metadata.
 // Incoming backing paths are replaced by that graph before any node or base
 // is kept. Raw payloads stay opaque so guest bytes cannot choose a disk driver.
+//
+// An optional second tar holds a memory snapshot's boot.json, declared by
+// boot_size in the manifest. Older format 3 readers require the first tar to have
+// exactly the original files but drain everything after it to verify zstd's
+// checksum. They can import these archives without restoring boot settings.
 
 import (
 	"archive/tar"
@@ -77,8 +82,10 @@ type archiveManifest struct {
 	Arch   string `json:"arch"`
 	// Snapshot is the engine's manifest, as the importing host will use it.
 	Snapshot krucibleSnapManifest `json:"snapshot"`
-	// Files are the entries after this one, in order.
+	// Files are the remaining entries in the main tar, in order.
 	Files []archiveFile `json:"files"`
+	// BootSize declares the daemon-only boot record in the optional trailer.
+	BootSize *int64 `json:"boot_size,omitempty"`
 	// Base identifies the root disk's base image; nil when it has none.
 	Base *archiveBase `json:"base,omitempty"`
 	// Layers are the images the snapshot's disks are layered over, each an
@@ -167,7 +174,7 @@ func archiveSnapshotFiles(m krucibleSnapManifest) ([]string, error) {
 	}
 	for i, name := range names {
 		reserved := name == archiveManifestFile || name == archiveBaseFile || name == snapshotManifestFile ||
-			strings.HasPrefix(name, archiveLayerPrefix) ||
+			name == snapshotBootFile || strings.HasPrefix(name, archiveLayerPrefix) ||
 			(i >= diskAt && (name == checkpointFile || name == memoryFile))
 		if !archiveFileName.MatchString(name) || reserved || slices.Index(names, name) != i {
 			return nil, badArchive("bad file name %q", name)
@@ -200,7 +207,7 @@ func (e *Engine) ExportSnapshot(ctx context.Context, w io.Writer, snapDir string
 		unlock()
 		return err
 	}
-	sources := make([]*os.File, 0, len(paths))
+	sources := make([]*os.File, 0, len(paths)+1)
 	closeSources := func() {
 		for _, src := range sources {
 			src.Close()
@@ -218,6 +225,23 @@ func (e *Engine) ExportSnapshot(ctx context.Context, w io.Writer, snapDir string
 			return fmt.Errorf("export: %w", err)
 		}
 		sources = append(sources, src)
+	}
+	if am.Snapshot.Type == "memory" {
+		src, fi, err := openDaemonMetadata(filepath.Join(snapDir, snapshotBootFile))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			unlock()
+			return fmt.Errorf("export: boot settings: %w", err)
+		default:
+			sources = append(sources, src)
+			if fi.Mode().Perm()&0o077 != 0 {
+				unlock()
+				return fmt.Errorf("export: %s is not private", src.Name())
+			}
+			size := fi.Size()
+			am.BootSize = &size
+		}
 	}
 	unlock()
 	// Cancellation must release inode pins even if the writer never returns.
@@ -483,6 +507,15 @@ func writeArchive(ctx context.Context, w io.Writer, am archiveManifest, sources 
 	if err := tw.Close(); err != nil {
 		return fmt.Errorf("export: %w", err)
 	}
+	if am.BootSize != nil {
+		trailer := tar.NewWriter(w)
+		if err := copyIntoArchive(ctx, trailer, sources[len(am.Files)], archiveFile{Name: snapshotBootFile, Size: *am.BootSize}, buf); err != nil {
+			return err
+		}
+		if err := trailer.Close(); err != nil {
+			return fmt.Errorf("export: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -543,6 +576,7 @@ func (e *Engine) ImportSnapshot(ctx context.Context, r io.Reader, destDir string
 			am.Base.SHA256, am.Base.Name, am.Base.Size)
 	}
 
+	// Staging must be private before receiving boot settings or guest RAM.
 	if err := os.Mkdir(destDir, 0o700); err != nil {
 		return imp, fmt.Errorf("import: %w", err)
 	}
@@ -563,16 +597,9 @@ func (e *Engine) ImportSnapshot(ctx context.Context, r io.Reader, destDir string
 	}()
 	buf := make([]byte, archiveBufSize)
 	for _, f := range files {
-		hdr, err := tr.Next()
-		if err != nil {
-			return imp, badArchive("%s is missing: %v", f.Name, err)
-		}
-		if hdr.Name != f.Name || hdr.Typeflag != tar.TypeReg || hdr.Size != f.Size {
-			return imp, badArchive("expected %s (%d bytes), found %q (%d bytes)", f.Name, f.Size, hdr.Name, hdr.Size)
-		}
 		// A base this host already has only needs reading past.
 		keep := !(f.Name == archiveBaseFile && base != "")
-		if err := receiveFile(ctx, tr, destDir, f, keep, buf); err != nil {
+		if err := receiveArchiveEntry(ctx, tr, destDir, f, keep, buf); err != nil {
 			return imp, err
 		}
 		// Before the large files arrive.
@@ -582,15 +609,24 @@ func (e *Engine) ImportSnapshot(ctx context.Context, r io.Reader, destDir string
 			}
 		}
 	}
-	if hdr, err := tr.Next(); err != io.EOF {
-		if err == nil {
-			return imp, badArchive("unexpected entry %q", hdr.Name)
+	if err := endArchive(tr); err != nil {
+		return imp, err
+	}
+	if am.BootSize != nil {
+		trailer := tar.NewReader(zr)
+		f := archiveFile{Name: snapshotBootFile, Size: *am.BootSize}
+		if err := receiveArchiveEntry(ctx, trailer, destDir, f, true, buf); err != nil {
+			return imp, err
 		}
-		return imp, badArchive("%v", err)
+		if err := endArchive(trailer); err != nil {
+			return imp, err
+		}
 	}
 	// Reading on to the end of the zstd stream checks its checksum.
-	if _, err := io.CopyBuffer(io.Discard, zr, buf); err != nil {
+	if n, err := io.CopyBuffer(io.Discard, zr, buf); err != nil {
 		return imp, badArchive("%v", err)
+	} else if am.BootSize != nil && n != 0 {
+		return imp, badArchive("unexpected data after %s", snapshotBootFile)
 	}
 
 	if err := validateArchiveDisks(destDir, &am); err != nil {
@@ -924,6 +960,9 @@ func (e *Engine) admitArchive(am *archiveManifest) ([]archiveFile, error) {
 	default:
 		return nil, badArchive("unknown snapshot type %q", m.Type)
 	}
+	if am.BootSize != nil && (m.Type != "memory" || *am.BootSize < 0) {
+		return nil, badArchive("invalid %s declaration", snapshotBootFile)
+	}
 	if m.Vcpus == 0 || m.MemMiB == 0 || len(m.Mounts) > 0 {
 		return nil, badArchive("the snapshot manifest isn't one an export writes")
 	}
@@ -1038,6 +1077,29 @@ func (e *Engine) admitArchive(am *archiveManifest) ([]archiveFile, error) {
 		}
 	}
 	return files, nil
+}
+
+func endArchive(tr *tar.Reader) error {
+	hdr, err := tr.Next()
+	switch err {
+	case io.EOF:
+		return nil
+	case nil:
+		return badArchive("unexpected entry %q", hdr.Name)
+	default:
+		return badArchive("%v", err)
+	}
+}
+
+func receiveArchiveEntry(ctx context.Context, tr *tar.Reader, dir string, f archiveFile, keep bool, buf []byte) error {
+	hdr, err := tr.Next()
+	if err != nil {
+		return badArchive("%s is missing: %v", f.Name, err)
+	}
+	if hdr.Name != f.Name || hdr.Typeflag != tar.TypeReg || hdr.Size != f.Size {
+		return badArchive("expected %s (%d bytes), found %q (%d bytes)", f.Name, f.Size, hdr.Name, hdr.Size)
+	}
+	return receiveFile(ctx, tr, dir, f, keep, buf)
 }
 
 // receiveFile reads f's contents from r: into dir when keep (leaving its

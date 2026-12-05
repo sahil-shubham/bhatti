@@ -4,12 +4,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
@@ -26,6 +29,9 @@ type Config struct {
 	APIURL       string `yaml:"api_url"`    // CLI: remote API endpoint (e.g. https://api.bhatti.sh)
 	AuthToken    string `yaml:"auth_token"` // CLI: API key for remote requests
 	DataDir      string `yaml:"data_dir"`   // defaults to ~/.bhatti
+
+	NodeName  string          `yaml:"node_name,omitempty"`
+	Admission AdmissionConfig `yaml:"admission,omitempty"`
 
 	// MountRoots permits live --mount sources only beneath these host directories.
 	// Empty disables live mounts. Roots must not expose bhatti's data or config directory.
@@ -73,6 +79,91 @@ type Config struct {
 
 	// Backup to S3-compatible storage
 	Backup *BackupConfig `yaml:"backup,omitempty"`
+}
+
+// AdmissionConfig limits new sandbox boots; zero disables that dimension.
+type AdmissionConfig struct {
+	VCPUs    float64 `yaml:"vcpus,omitempty"`
+	MemoryMB int     `yaml:"memory_mb,omitempty"`
+}
+
+func (a AdmissionConfig) Validate() error {
+	if a.VCPUs < 0 || math.IsNaN(a.VCPUs) || math.IsInf(a.VCPUs, 0) || a.MemoryMB < 0 {
+		return fmt.Errorf("admission vcpus and memory_mb must be finite and non-negative")
+	}
+	return nil
+}
+
+var entityName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
+
+func IsEntityName(name string) bool {
+	return entityName.MatchString(name)
+}
+
+// ResolveNodeName runs at daemon startup with the data directory already in
+// place. Config loading alone must not assign an identity on CLI machines.
+func (c *Config) ResolveNodeName() (string, error) {
+	validate := func(name string) (string, error) {
+		if !IsEntityName(name) {
+			return "", fmt.Errorf("invalid node_name %q: must match %s", name, entityName)
+		}
+		return name, nil
+	}
+	if c.NodeName != "" {
+		return validate(c.NodeName)
+	}
+	path := filepath.Join(c.DataDir, "node_name")
+	if data, err := os.ReadFile(path); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return "", err
+		}
+		return validate(strings.TrimSuffix(string(data), "\n"))
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
+	if _, err := validate(name); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(c.DataDir, ".node_name-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if _, err := tmp.WriteString(name + "\n"); err != nil {
+		return "", err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	// Publish complete contents without replacing an established identity.
+	if err := os.Link(tmp.Name(), path); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		return validate(strings.TrimSuffix(string(data), "\n"))
+	}
+	dir, err := os.Open(c.DataDir)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 // RateLimits are per-user token buckets for API requests. They stop runaway

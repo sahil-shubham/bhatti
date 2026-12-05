@@ -22,7 +22,13 @@ type User struct {
 }
 
 func (s *Store) CreateUser(ctx context.Context, u User) error {
-	_, err := s.db.ExecContext(
+	return insertUser(ctx, s.db, u)
+}
+
+func insertUser(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, u User) error {
+	_, err := db.ExecContext(
 		ctx, `INSERT INTO users (id, name, api_key_hash, max_sandboxes, max_cpus_per_sandbox, max_memory_mb_per_sandbox, subnet_index, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.ID, u.Name, u.APIKeyHash, u.MaxSandboxes, u.MaxCPUsPerSandbox, u.MaxMemoryMBPerSandbox, u.SubnetIndex, u.CreatedAt,
@@ -75,7 +81,13 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 
 // DeleteUser removes a user. Fails if the user has active sandboxes or secrets.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	count, err := s.CountUserSandboxes(ctx, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	count, err := countUserSandboxes(ctx, tx, id)
 	if err != nil {
 		return fmt.Errorf("store: count user sandboxes: %w", err)
 	}
@@ -85,14 +97,14 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	if count > 0 {
 		return wrap(ErrInUse, "user has %d active sandbox(es) — destroy them first", count)
 	}
-	secrets, err := s.ListUserSecrets(ctx, id)
-	if err != nil {
-		return fmt.Errorf("store: list user secrets: %w", err)
+	var secrets int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM secrets WHERE user_id = ?`, id).Scan(&secrets); err != nil {
+		return fmt.Errorf("store: count user secrets: %w", err)
 	}
-	if len(secrets) > 0 {
-		return wrap(ErrInUse, "user has %d secret(s) — delete them first", len(secrets))
+	if secrets > 0 {
+		return wrap(ErrInUse, "user has %d secret(s) — delete them first", secrets)
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -100,22 +112,34 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	if n == 0 {
 		return wrap(ErrNotFound, "user %q not found", id)
 	}
-	return nil
+	return tx.Commit()
 }
 
-// NextSubnetIndex returns MAX(subnet_index)+1 for allocating new user networks.
-func (s *Store) NextSubnetIndex(ctx context.Context) (int, error) {
-	var maxIdx sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(subnet_index) FROM users`).Scan(&maxIdx); err != nil {
+// CreateUserWithSubnet allocates the subnet under the same SQLite write lock
+// as the insert, so another writer cannot observe and reuse the same maximum.
+func (s *Store) CreateUserWithSubnet(ctx context.Context, u User) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var maxIdx int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(subnet_index), 0) FROM users`).Scan(&maxIdx); err != nil {
 		return 0, fmt.Errorf("store: next subnet index: %w", err)
 	}
-	if !maxIdx.Valid {
-		return 1, nil
+	if maxIdx < 0 || maxIdx >= int64(^uint(0)>>1) {
+		return 0, fmt.Errorf("store: next subnet index: invalid maximum %d", maxIdx)
 	}
-	if maxIdx.Int64 < 0 || maxIdx.Int64 >= int64(^uint(0)>>1) {
-		return 0, fmt.Errorf("store: next subnet index: invalid maximum %d", maxIdx.Int64)
+	u.SubnetIndex = int(maxIdx) + 1
+	u.CreatedAt = now(ctx)
+	if err := insertUser(ctx, tx, u); err != nil {
+		return 0, err
 	}
-	return int(maxIdx.Int64) + 1, nil
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return u.SubnetIndex, nil
 }
 
 // RotateUserKey updates a user's API key hash. Returns error if user not found.

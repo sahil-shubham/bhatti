@@ -59,18 +59,19 @@ func TestAttachPersistentVolumeRejectsFailedAttachmentCount(t *testing.T) {
 	}
 }
 
-func TestNextSubnetIndexRejectsFailedScanAndInvalidIndex(t *testing.T) {
+func TestCreateUserWithSubnetRejectsFailedScanAndInvalidIndex(t *testing.T) {
 	s := testStore(t)
 	if _, err := s.db.Exec(`INSERT INTO users (id, name, api_key_hash, subnet_index) VALUES ('u', 'user', 'key', -1)`); err != nil {
 		t.Fatal(err)
 	}
-	if idx, err := s.NextSubnetIndex(t.Context()); err == nil || idx != 0 {
+	u := User{ID: "new", Name: "new", APIKeyHash: "new-key"}
+	if idx, err := s.CreateUserWithSubnet(t.Context(), u); err == nil || idx != 0 {
 		t.Fatalf("invalid subnet index: got %d, %v", idx, err)
 	}
 	if _, err := s.db.Exec(`DROP TABLE users`); err != nil {
 		t.Fatal(err)
 	}
-	if idx, err := s.NextSubnetIndex(t.Context()); err == nil || idx != 0 || !strings.Contains(err.Error(), "next subnet index") {
+	if idx, err := s.CreateUserWithSubnet(t.Context(), u); err == nil || idx != 0 || !strings.Contains(err.Error(), "next subnet index") {
 		t.Fatalf("failed subnet scan: got %d, %v", idx, err)
 	}
 }

@@ -840,9 +840,12 @@ func (e *Engine) create(ctx context.Context, spec engine.SandboxSpec, opts creat
 		return info, fmt.Errorf("create: lock nodes: %w", err)
 	}
 	defer unlock()
-	id, err := generateID()
-	if err != nil {
-		return info, err
+	id := engine.ReservedEngineID(ctx)
+	if id == "" {
+		id, err = generateID()
+		if err != nil {
+			return info, err
+		}
 	}
 	sandboxDir := filepath.Join(e.cfg.DataDir, "sandboxes", id)
 	sockDir := filepath.Join(e.cfg.SocketDir, id)

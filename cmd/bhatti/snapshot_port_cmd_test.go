@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -44,7 +44,7 @@ func serveCLI(t *testing.T, handler http.HandlerFunc) {
 // leaves no file that could be imported as a whole one.
 func TestSnapshotExportLeavesNoPartialArchive(t *testing.T) {
 	archive := bytes.Repeat([]byte("archive"), 200_000)
-	var breakOff bool
+	var breakOff atomic.Bool
 	serveCLI(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/snapshots/dev-ready/export" || r.Header.Get("Authorization") != "Bearer tok" {
 			w.WriteHeader(404)
@@ -56,7 +56,7 @@ func TestSnapshotExportLeavesNoPartialArchive(t *testing.T) {
 			return
 		}
 		w.Write(archive[:len(archive)/2])
-		if breakOff {
+		if breakOff.Load() {
 			panic(http.ErrAbortHandler)
 		}
 		w.Write(archive[len(archive)/2:])
@@ -64,14 +64,16 @@ func TestSnapshotExportLeavesNoPartialArchive(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "dev-ready.tar.zst")
 	noFile := func() {
 		t.Helper()
-		for _, p := range []string{out, out + ".partial"} {
-			if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("%s exists after a failed export", p)
-			}
+		entries, err := os.ReadDir(filepath.Dir(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("a failed export left files behind: %v", entries)
 		}
 	}
 
-	breakOff = true
+	breakOff.Store(true)
 	if _, err := exportSnapshot("dev-ready", out, false); err == nil || !strings.Contains(err.Error(), "broke off") {
 		t.Fatalf("export that broke off: %v", err)
 	}
@@ -92,12 +94,27 @@ func TestSnapshotExportLeavesNoPartialArchive(t *testing.T) {
 	}
 	noFile()
 
-	breakOff = false
+	breakOff.Store(false)
+	// Don't reuse the predictable .partial path older clients wrote to.
+	stale := out + ".partial"
+	if err := os.WriteFile(stale, []byte("another file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if n, err := exportSnapshot("dev-ready", out, false); err != nil || n != int64(len(archive)) {
 		t.Fatalf("export: %d bytes, %v", n, err)
 	}
 	if got, _ := os.ReadFile(out); !bytes.Equal(got, archive) {
 		t.Fatal("the exported file isn't the archive")
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("archive mode = %o, want 600", got)
+	}
+	if got, err := os.ReadFile(stale); err != nil || string(got) != "another file" {
+		t.Fatalf("an export touched another file at the old staging path: %q, %v", got, err)
 	}
 }
 

@@ -85,6 +85,41 @@ func TestSnapshotKeepsItsSourceAndSubstitution(t *testing.T) {
 	}
 }
 
+func TestSnapshotCreationTimeWithLegacyRows(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	const legacy = "2026-12-05 03:00:36.537238006 +0000 UTC m=+146032.603122787"
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO snapshots
+		(id, user_id, name, source_sandbox, mem_path, vm_path, rootfs_path, config_path, manifest_json, created_at)
+		VALUES ('legacy', 'alice', 'legacy', 'sb1', '', '', '', '', '{}', ?)`, legacy); err != nil {
+		t.Fatal(err)
+	}
+	legacyTime := time.Date(2026, 12, 5, 3, 0, 36, 537238006, time.UTC)
+	snap := snapshotFixture("new", "alice", "new")
+	snap.CreatedAt = legacyTime.Add(-time.Nanosecond).In(time.FixedZone("west", -7*3600))
+	if err := s.CreateSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+
+	var persisted string
+	if err := s.db.QueryRowContext(ctx, `SELECT CAST(created_at AS TEXT) FROM snapshots WHERE id = 'new'`).Scan(&persisted); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, persisted)
+	if err != nil || parsed.Location() != time.UTC || !parsed.Equal(snap.CreatedAt) {
+		t.Fatalf("snapshot time %q: want %v as UTC RFC3339, got %v (%v)", persisted, snap.CreatedAt, parsed, err)
+	}
+	old, err := s.GetSnapshot(ctx, "alice", "legacy")
+	if err != nil || !old.CreatedAt.Equal(legacyTime) {
+		t.Fatalf("legacy snapshot = %+v, err = %v; want timestamp %v", old, err, legacyTime)
+	}
+	list, err := s.ListSnapshots(ctx, "alice")
+	if err != nil || len(list) != 2 || list[0].ID != "legacy" || list[1].ID != "new" ||
+		!list[0].CreatedAt.Equal(legacyTime) || !list[1].CreatedAt.Equal(snap.CreatedAt) {
+		t.Fatalf("snapshot list = %+v, err = %v; want newest first across both time formats", list, err)
+	}
+}
+
 // TestCreateSnapshotIsAtomic: the record and what it keeps go in together or
 // not at all.
 func TestCreateSnapshotIsAtomic(t *testing.T) {
