@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,13 +102,14 @@ func (e *routingEngine) Tunnel(ctx context.Context, id string, port int) (io.Rea
 }
 
 type routingMember struct {
-	name string
-	st   *store.Store
-	eng  *routingEngine
-	srv  *Server
-	mux  transport.Mux
-	pub  *httptest.Server
-	hops atomic.Int64
+	name       string
+	st         *store.Store
+	eng        *routingEngine
+	srv        *Server
+	mux        transport.Mux
+	pub        *httptest.Server
+	memberHTTP *http.Server
+	hops       atomic.Int64
 }
 
 func newRoutingPair(t *testing.T, guest string, opts ...ServerOption) ([2]*routingMember, *routingReplication) {
@@ -169,6 +171,7 @@ func newRoutingPair(t *testing.T, guest string, opts ...ServerOption) ([2]*routi
 			member.hops.Add(1)
 			api.ServeHTTP(w, r)
 		})}
+		member.memberHTTP = memberHTTP
 		go func() { _ = memberHTTP.Serve(ln) }()
 		t.Cleanup(func() { memberHTTP.Close() })
 		member.pub = httptest.NewServer(member.srv)
@@ -477,6 +480,102 @@ func TestStandaloneDoesNotForwardForeignNodeColumn(t *testing.T) {
 	resp := routingRequest(t, ts.URL, routingAPI, "POST", "/sandboxes/"+sb.ID+"/exec", strings.NewReader(`{"cmd":["echo"]}`), nil)
 	if resp.status != 200 || !strings.Contains(resp.body, "mock output") {
 		t.Fatalf("standalone exec = %+v", resp)
+	}
+}
+
+func TestClusterSandboxListThermal(t *testing.T) {
+	m, _ := newRoutingPair(t, "")
+	hot := routingSandbox(t, m[0], m[0], "thermal-local", "local")
+	mustRouteTest(t, m[0].eng.EnsureHot(t.Context(), hot.EngineID))
+	type state struct {
+		ID      string `json:"id"`
+		Status  string `json:"status"`
+		Thermal string `json:"thermal"`
+	}
+	list := func(member *routingMember, want ...state) time.Duration {
+		t.Helper()
+		start := time.Now()
+		resp := routingRequest(t, member.pub.URL, routingAPI, "GET", "/sandboxes", nil, nil)
+		elapsed := time.Since(start)
+		if resp.status != http.StatusOK {
+			t.Fatalf("list through %s: %+v", member.name, resp)
+		}
+		var rows []state
+		mustRouteTest(t, json.Unmarshal([]byte(resp.body), &rows))
+		if len(rows) != len(want) {
+			t.Fatalf("list through %s: got %v, want %v", member.name, rows, want)
+		}
+		for _, entry := range want {
+			if !slices.Contains(rows, entry) {
+				t.Errorf("list through %s: missing %+v in %+v", member.name, entry, rows)
+			}
+		}
+		return elapsed
+	}
+	local := state{"thermal-local", "running", "hot"}
+	list(m[0], local)
+	if got := m[1].hops.Load(); got != 0 {
+		t.Errorf("local-only list made %d member requests", got)
+	}
+
+	warm := routingSandbox(t, m[0], m[1], "thermal-remote", "remote")
+	mustRouteTest(t, m[1].eng.Pause(t.Context(), warm.EngineID))
+	other := routingSandbox(t, m[0], m[1], "thermal-other", "other")
+	mustRouteTest(t, m[1].eng.EnsureHot(t.Context(), other.EngineID))
+	live := []state{local, {warm.ID, "running", "warm"}, {other.ID, "running", "hot"}}
+	for i, member := range m {
+		owner := m[1-i]
+		before := owner.hops.Load()
+		list(member, live...)
+		if got := owner.hops.Load() - before; got != 1 {
+			t.Errorf("list through %s made %d requests to %s, want one", member.name, got, owner.name)
+		}
+	}
+
+	median := func(want ...state) time.Duration {
+		var elapsed [9]time.Duration
+		for i := range elapsed {
+			elapsed[i] = list(m[0], want...)
+		}
+		slices.Sort(elapsed[:])
+		return elapsed[len(elapsed)/2]
+	}
+	available := median(live...)
+	mustRouteTest(t, m[0].st.SetMemberDown(t.Context(), m[1].name, true))
+	before := m[1].hops.Load()
+	noRPC := median(local, state{warm.ID, "unknown", ""}, state{other.ID, "unknown", ""})
+	if got := m[1].hops.Load() - before; got != 0 {
+		t.Errorf("list made %d requests to a member marked down", got)
+	}
+	t.Logf("loopback list median: %s with pooled thermal RPC, %s without RPC, delta %s", available, noRPC, available-noRPC)
+
+	mustRouteTest(t, m[0].st.SetMemberDown(t.Context(), m[1].name, false))
+	mustRouteTest(t, m[1].memberHTTP.Close())
+	list(m[0], local, state{warm.ID, "running", ""}, state{other.ID, "running", ""})
+
+	body := strings.NewReader(fmt.Sprintf(`[%q]`, hot.EngineID))
+	resp := routingRequest(t, m[0].pub.URL, routingAPI, "POST", memberThermalPath, body, http.Header{
+		headerForwardedBy: {m[1].name},
+	})
+	if resp.status != http.StatusNotFound {
+		t.Errorf("public API exposed member thermal path: %+v", resp)
+	}
+}
+
+func TestClusterSandboxInspectThermal(t *testing.T) {
+	m, _ := newRoutingPair(t, "")
+	sb := routingSandbox(t, m[0], m[0], "inspect-thermal", "inspect")
+	mustRouteTest(t, m[0].eng.Pause(t.Context(), sb.EngineID))
+	for _, member := range m {
+		resp := routingRequest(t, member.pub.URL, routingAPI, "GET", "/sandboxes/"+sb.Name, nil, nil)
+		if resp.status != http.StatusOK || !strings.Contains(resp.body, `"thermal":"warm"`) {
+			t.Errorf("inspect through %s: %+v, want thermal warm", member.name, resp)
+		}
+	}
+	mustRouteTest(t, m[0].st.RemoveMember(t.Context(), m[1].name))
+	resp := routingRequest(t, m[0].pub.URL, routingAPI, "GET", "/sandboxes/"+sb.Name, nil, nil)
+	if resp.status != http.StatusOK || strings.Contains(resp.body, `"thermal"`) {
+		t.Errorf("single-member inspect changed shape: %+v", resp)
 	}
 }
 

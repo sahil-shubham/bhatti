@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/sahil-shubham/bhatti/pkg/engine"
@@ -132,18 +133,51 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 		urlsByID[r.SandboxID] = append(urlsByID[r.SandboxID], url)
 	}
 
+	var foreignRows map[string][]int
 	enriched := make([]enrichedSandbox, len(list))
 	for i, sb := range list {
-		if self != "" && sb.Node != "" && sb.Node != self && !available[sb.Node] {
+		foreign := self != "" && sb.Node != "" && sb.Node != self
+		if foreign && !available[sb.Node] {
 			sb.Status = "unknown"
 		}
 		enriched[i] = enrichedSandbox{Sandbox: sb}
-		if hasThermal && sb.Status == "running" && (self == "" || sb.Node == "" || sb.Node == self) {
-			enriched[i].Thermal = te.ThermalState(sb.EngineID)
+		if sb.Status == "running" {
+			if foreign {
+				if foreignRows == nil {
+					foreignRows = make(map[string][]int)
+				}
+				foreignRows[sb.Node] = append(foreignRows[sb.Node], i)
+			} else if hasThermal {
+				enriched[i].Thermal = te.ThermalState(sb.EngineID)
+			}
 		}
 		if urls, ok := urlsByID[sb.ID]; ok {
 			enriched[i].URLs = urls
 		}
+	}
+	if len(foreignRows) != 0 {
+		// Thermal state is owner-local and optional; slow peers share
+		// one latency budget and cannot fail the metadata read.
+		ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+		defer cancel()
+		var wg sync.WaitGroup
+		for node, rows := range foreignRows {
+			wg.Go(func() {
+				ids := make([]string, len(rows))
+				for i, row := range rows {
+					ids[i] = enriched[row].EngineID
+				}
+				states, err := s.forwarder.ThermalStates(ctx, node, ids)
+				if err != nil {
+					slog.Debug("cluster.thermal_lookup_failed", "node", node, "error", err)
+					return
+				}
+				for i, row := range rows {
+					enriched[row].Thermal = states[ids[i]]
+				}
+			})
+		}
+		wg.Wait()
 	}
 	writeJSON(w, 200, enriched)
 }
@@ -840,6 +874,21 @@ func (s *Server) handleSandboxGet(w http.ResponseWriter, r *http.Request) {
 		}
 		sb.Status = info.Status
 		sb.IP = info.IP
+	}
+	// Routing already brought this read to the owner. Keep the legacy
+	// inspect shape for standalone and single-member daemons.
+	if s.forwarder != nil && sb.Status == "running" {
+		if te, ok := thermalOf(s.engine); ok {
+			if state := te.ThermalState(sb.EngineID); state != "" {
+				if multi, _ := s.store.HasOtherServingMember(r.Context(), s.forwarder.Self()); multi {
+					writeJSON(w, 200, struct {
+						*store.Sandbox
+						Thermal string `json:"thermal"`
+					}{sb, state})
+					return
+				}
+			}
+		}
 	}
 	writeJSON(w, 200, sb)
 }

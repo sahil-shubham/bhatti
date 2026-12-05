@@ -39,6 +39,10 @@ func (s *Server) MemberHandler() http.Handler {
 				errResp(w, http.StatusForbidden, "forwarding member does not match peer identity")
 				return
 			}
+			if r.URL.Path == memberThermalPath {
+				s.handleMemberThermal(w, r)
+				return
+			}
 			if addr := r.Header.Get(headerClientAddr); addr != "" {
 				r.RemoteAddr = addr
 			}
@@ -63,6 +67,28 @@ func (s *Server) MemberHandler() http.Handler {
 		}
 		s.serveHTTP(w, r)
 	})
+}
+
+func (s *Server) handleMemberThermal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		errResp(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var engineIDs []string
+	if err := readJSON(r, &engineIDs); err != nil {
+		errResp(w, http.StatusBadRequest, "invalid engine IDs")
+		return
+	}
+	states := make(map[string]string)
+	if te, ok := thermalOf(s.engine); ok {
+		for _, id := range engineIDs {
+			if state := te.ThermalState(id); state != "" {
+				states[id] = state
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, states)
 }
 
 func catchUp(ctx context.Context, barrier func(context.Context) error) bool {

@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -26,12 +29,15 @@ const (
 	headerForwardAPI = "Bhatti-Forward-API"
 )
 
-// Forwarder sends a whole request to another member. A non-nil return means
-// nothing reached that member and no response was written; only then can a
-// caller safely choose another node without an explicit refusal.
+const memberThermalPath = "/_cluster/thermal"
+
+// Forwarder sends requests to other members.
 type Forwarder interface {
 	Self() string
+	// ForwardTo returns an error only if nothing reached the member and no
+	// response was written; only then is it safe to choose another node.
 	ForwardTo(w http.ResponseWriter, r *http.Request, node string) error
+	ThermalStates(ctx context.Context, node string, engineIDs []string) (map[string]string, error)
 }
 
 func WithForwarder(f Forwarder) ServerOption {
@@ -78,6 +84,33 @@ func NewForwarder(self string, dial func(context.Context, string) (net.Conn, err
 func (f *memberForwarder) Self() string { return f.self }
 
 func (f *memberForwarder) CloseIdleConnections() { f.transport.CloseIdleConnections() }
+
+func (f *memberForwarder) ThermalStates(ctx context.Context, node string, engineIDs []string) (map[string]string, error) {
+	body, _ := json.Marshal(engineIDs)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+node+memberThermalPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(headerForwardedBy, f.self)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.transport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("member thermal lookup: HTTP %d", resp.StatusCode)
+	}
+	var states map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&states); err != nil {
+		return nil, err
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
 
 func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node string) error {
 	rw, ok := w.(*memberResponseWriter)
