@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -12,6 +13,43 @@ import (
 
 	"github.com/hashicorp/raft"
 )
+
+func TestRecoverDiscardsEntriesNotDurablyApplied(t *testing.T) {
+	c := newTestCluster(t)
+	a := c.bootstrap(newTestSM())
+	b := c.addNonvoter(a, "b", memberRole)
+	c.propose(a, "durable")
+	c.catchUp(b)
+	term := b.State().Term
+	must(t, b.Shutdown())
+	b.mux.Close()
+	must(t, a.Shutdown())
+
+	// A follower can acknowledge a log entry but lose contact before it
+	// learns the commit index. RecoverCluster would normally apply it.
+	dir := filepath.Join(b.cfg.DataDir, "cluster", "raft")
+	logs, _, err := openRaftStores(dir, io.Discard)
+	must(t, err)
+	last, err := logs.LastIndex()
+	must(t, err)
+	must(t, logs.StoreLog(&raft.Log{Index: last + 1, Term: term, Type: raft.LogCommand, Data: []byte("not-applied")}))
+	must(t, logs.Close())
+
+	before, err := b.sm.AppliedIndex(c.ctx)
+	must(t, err)
+	must(t, Recover(b.cfg, func(uint64, []ServerState) error { return nil }))
+	after, err := b.sm.AppliedIndex(c.ctx)
+	must(t, err)
+	if after != before || b.sm.value("durable") != 1 || b.sm.value("not-applied") != 0 {
+		t.Fatalf("recover changed the durable state: index was %d, now %d", before, after)
+	}
+	recovered := c.start(b.cfg, b.sm)
+	c.leader(recovered)
+	c.propose(recovered, "after")
+	if b.sm.value("not-applied") != 0 {
+		t.Fatal("restarting the recovered node replayed an unapplied entry")
+	}
+}
 
 func TestProposeFromLeaderAndFollower(t *testing.T) {
 	c := newTestCluster(t)

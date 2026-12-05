@@ -97,7 +97,7 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	self := ""
-	var down map[string]bool
+	var available map[string]bool
 	if s.forwarder != nil {
 		self = s.forwarder.Self()
 		if slices.ContainsFunc(list, func(sb store.Sandbox) bool { return sb.Node != "" && sb.Node != self }) {
@@ -106,13 +106,9 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 				errRespInternal(w, r, "list sandbox members failed", err)
 				return
 			}
+			available = make(map[string]bool, len(members))
 			for _, m := range members {
-				if m.Down {
-					if down == nil {
-						down = make(map[string]bool)
-					}
-					down[m.Name] = true
-				}
+				available[m.Name] = m.Role == "member" && !m.Down
 			}
 		}
 	}
@@ -138,7 +134,7 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 
 	enriched := make([]enrichedSandbox, len(list))
 	for i, sb := range list {
-		if down[sb.Node] {
+		if self != "" && sb.Node != "" && sb.Node != self && !available[sb.Node] {
 			sb.Status = "unknown"
 		}
 		enriched[i] = enrichedSandbox{Sandbox: sb}

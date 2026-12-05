@@ -86,3 +86,39 @@ func TestReconcileOrphanedVolumeFilesKeepsFilesOnDatabaseError(t *testing.T) {
 		t.Fatalf("volume deleted when database query failed: %v", err)
 	}
 }
+
+func TestReconcileNodeStorageKeepsUnrecordedFilesOnRecoveredStartup(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.New(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := os.MkdirAll(filepath.Join(dir, "cluster"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeClusterRecovery(dir, clusterRecoveryPruned); err != nil {
+		t.Fatal(err)
+	}
+	volDir := filepath.Join(dir, "volumes", "owner")
+	if err := os.MkdirAll(volDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(volDir, "missing-row.ext4")
+	if err := os.WriteFile(file, []byte("volume contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileNodeStorage(ctx, dir, "self", st); err != nil {
+		t.Fatal(err)
+	}
+	if contents, err := os.ReadFile(file); err != nil || string(contents) != "volume contents" {
+		t.Fatalf("recovered startup lost an unrecorded volume: %q, %v", contents, err)
+	}
+	if err := reconcileNodeStorage(ctx, dir, "self", st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("unrecorded volume was not removed on a later normal startup: %v", err)
+	}
+}

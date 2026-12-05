@@ -118,7 +118,9 @@ func TestNodeStartupCleanupPreservesForeignResources(t *testing.T) {
 	if err := os.WriteFile(orphan, []byte("orphan"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reconcileNodeStorage(ctx, dir, "self", st)
+	if err := reconcileNodeStorage(ctx, dir, "self", st); err != nil {
+		t.Fatal(err)
+	}
 	for id, wantAttached := range map[string]bool{
 		"local-dead": false, "legacy-missing": false, "foreign-unknown": true, "foreign-running": true,
 	} {

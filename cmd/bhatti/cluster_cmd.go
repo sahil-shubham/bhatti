@@ -59,7 +59,7 @@ func init() {
 	transfer.Use = "transfer-leader [<name>]"
 	remove := clusterOperation("remove", "Remove a node from cluster membership", exactArgs(1))
 	remove.Flags().BoolP("yes", "y", false, "Skip confirmation")
-	parent.AddCommand(initCmd, joinCmd, tokenCmd, listCmd, cordon, uncordon, transfer, remove)
+	parent.AddCommand(initCmd, joinCmd, tokenCmd, listCmd, cordon, uncordon, transfer, remove, newClusterRecoverCmd())
 	rootCmd.AddCommand(parent)
 }
 

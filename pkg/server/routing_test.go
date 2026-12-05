@@ -507,3 +507,24 @@ func TestClusterRoutedVolumeDoesNotActWhenOwnerUnavailable(t *testing.T) {
 		t.Fatalf("owner's disk was not removed: %v", err)
 	}
 }
+
+func TestClusterRemovedSandboxOwnerReadsUnknownAndTombstones(t *testing.T) {
+	m, _ := newRoutingPair(t, "")
+	sb := routingSandbox(t, m[0], m[1], "lost", "lost")
+	mustRouteTest(t, m[0].st.RemoveMember(t.Context(), m[1].name))
+	path := "/sandboxes/" + sb.ID
+	for _, lookup := range []string{path, "/sandboxes"} {
+		got := routingRequest(t, m[0].pub.URL, routingAPI, "GET", lookup, nil, nil)
+		if got.status != http.StatusOK || !strings.Contains(got.body, `"status":"unknown"`) {
+			t.Fatalf("GET %s for a removed owner: %+v", lookup, got)
+		}
+	}
+	got := routingRequest(t, m[0].pub.URL, routingAPI, "DELETE", path, nil, nil)
+	if got.status != http.StatusOK {
+		t.Fatalf("destroy for a removed owner: %+v", got)
+	}
+	tombstones, err := m[0].st.ListNodeSandboxTombstones(t.Context(), m[1].name)
+	if err != nil || len(tombstones) != 1 || tombstones[0].ID != sb.ID {
+		t.Fatalf("lost sandbox was not tombstoned: %+v, %v", tombstones, err)
+	}
+}

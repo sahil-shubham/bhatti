@@ -90,10 +90,33 @@ type Node struct {
 }
 
 func Start(cfg NodeConfig) (*Node, error) {
+	return start(cfg, defaultRaftConfig(cfg.Name))
+}
+
+func defaultRaftConfig(name string) *raft.Config {
 	rc := raft.DefaultConfig()
 	rc.LogLevel = "WARN"
-	rc.LogOutput = raftLog(cfg.Name)
-	return start(cfg, rc)
+	rc.LogOutput = raftLog(name)
+	return rc
+}
+
+func openRaftStores(dir string, logOutput io.Writer) (*boltdb.BoltStore, *raft.FileSnapshotStore, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, nil, fmt.Errorf("create raft directory: %w", err)
+	}
+	logs, err := boltdb.New(boltdb.Options{
+		Path:        filepath.Join(dir, "raft.db"),
+		BoltOptions: &bbolt.Options{Timeout: time.Second},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open raft database: %w", err)
+	}
+	snapshots, err := raft.NewFileSnapshotStore(dir, 2, logOutput)
+	if err != nil {
+		_ = logs.Close()
+		return nil, nil, fmt.Errorf("open raft snapshot store: %w", err)
+	}
+	return logs, snapshots, nil
 }
 
 func start(cfg NodeConfig, rc *raft.Config) (*Node, error) {
@@ -117,15 +140,9 @@ func start(cfg NodeConfig, rc *raft.Config) (*Node, error) {
 	}
 
 	dir := filepath.Join(cfg.DataDir, "cluster", "raft")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("create raft directory: %w", err)
-	}
-	logs, err := boltdb.New(boltdb.Options{
-		Path:        filepath.Join(dir, "raft.db"),
-		BoltOptions: &bbolt.Options{Timeout: time.Second},
-	})
+	logs, snapshots, err := openRaftStores(dir, rc.LogOutput)
 	if err != nil {
-		return nil, fmt.Errorf("open raft database: %w", err)
+		return nil, err
 	}
 	owned := false
 	defer func() {
@@ -133,10 +150,6 @@ func start(cfg NodeConfig, rc *raft.Config) (*Node, error) {
 			_ = logs.Close()
 		}
 	}()
-	snapshots, err := raft.NewFileSnapshotStore(dir, 2, rc.LogOutput)
-	if err != nil {
-		return nil, fmt.Errorf("open raft snapshot store: %w", err)
-	}
 	fsm, err := openFSM(cfg.SM, dir, logs, snapshots)
 	if err != nil {
 		return nil, err

@@ -68,8 +68,11 @@ func openDaemonStore(ctx context.Context, cfg *pkg.Config, name string) (*store.
 }
 
 func startClusterStack(parent context.Context, cfg *pkg.Config, id clusterIdentity, keys clusterKeys, st *store.Store) (*clusterStack, error) {
+	recovery, err := readClusterRecovery(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	var ca *transport.CA
-	var err error
 	if id.Role == "member" {
 		ca, err = transport.LoadCA(keys.caCert, keys.caKey)
 		if err != nil {
@@ -86,6 +89,9 @@ func startClusterStack(parent context.Context, cfg *pkg.Config, id clusterIdenti
 		n := nodeRef.Load()
 		if n != nil && n.HasRaftMember(name) {
 			return true
+		}
+		if recovery == clusterRecoveryPending {
+			return false
 		}
 		if id.SeedThrough == 0 {
 			// The first member's imported store predates Raft's configuration.
@@ -123,6 +129,12 @@ func startClusterStack(parent context.Context, cfg *pkg.Config, id clusterIdenti
 		_ = mux.Close()
 		return nil, err
 	}
+	st.SetReplicator(n)
+	if recovery == clusterRecoveryPending {
+		if err := pruneRecoveredMembership(parent, cfg, id, n, st); err != nil {
+			return nil, errors.Join(err, n.Shutdown(), mux.Close())
+		}
+	}
 	nodeRef.Store(n)
 	if id.Bootstrap {
 		id.Bootstrap = false
@@ -132,7 +144,6 @@ func startClusterStack(parent context.Context, cfg *pkg.Config, id clusterIdenti
 			return nil, err
 		}
 	}
-	st.SetReplicator(n)
 	st.SetCommandGate(func(typ string, v int) error { return checkCommandGate(st, n, typ, v) })
 	ctx, cancel := context.WithCancel(parent)
 	stack := &clusterStack{node: n, mux: mux, cancel: cancel}

@@ -374,13 +374,14 @@ func confirmAction(cmd *cobra.Command, msg string) bool {
 	if yes {
 		return true
 	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		fmt.Fprintf(os.Stderr, "Use --yes to confirm in non-interactive mode\n")
+	in, ok := cmd.InOrStdin().(*os.File)
+	if !ok || !term.IsTerminal(int(in.Fd())) {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Use --yes to confirm in non-interactive mode")
 		return false
 	}
-	fmt.Fprintf(os.Stderr, "%s [y/N]: ", msg)
+	fmt.Fprintf(cmd.ErrOrStderr(), "%s [y/N]: ", msg)
 	var answer string
-	fmt.Scanln(&answer)
+	fmt.Fscanln(in, &answer)
 	return strings.ToLower(answer) == "y"
 }
 

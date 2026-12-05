@@ -37,14 +37,21 @@ type replicaFSM struct {
 	err         error
 }
 
-func openFSM(sm StateMachine, dir string, stable raft.StableStore, snapshots raft.SnapshotStore) (*replicaFSM, error) {
+func newReplicaFSM(sm StateMachine, dir string, stable raft.StableStore) (*replicaFSM, error) {
 	applied, err := sm.AppliedIndex(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("read state machine applied index: %w", err)
 	}
-	f := &replicaFSM{
+	return &replicaFSM{
 		sm: sm, stable: stable, dir: dir, command: applied, through: applied,
 		changed: make(chan struct{}), failed: make(chan struct{}),
+	}, nil
+}
+
+func openFSM(sm StateMachine, dir string, stable raft.StableStore, snapshots raft.SnapshotStore) (*replicaFSM, error) {
+	f, err := newReplicaFSM(sm, dir, stable)
+	if err != nil {
+		return nil, err
 	}
 	list, err := snapshots.List()
 	if err != nil {

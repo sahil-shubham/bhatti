@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -337,4 +339,172 @@ func TestClusterLifecycle(t *testing.T) {
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 		t.Fatalf("orphan file was not reconciled after the barrier: %v", err)
 	}
+}
+
+func TestClusterRecoverRefusesUnsafeTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		role string
+		lock bool
+		want string
+	}{
+		{name: "no cluster config", want: "requires a clustered data directory"},
+		{name: "no cluster identity", role: "member", want: "requires a clustered data directory"},
+		{name: "witness", role: "witness", want: "no engine or age key"},
+		{name: "locked", role: "member", lock: true, want: "stop the bhatti daemon"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &pkg.Config{DataDir: t.TempDir(), NodeName: "survivor"}
+			if tc.role != "" {
+				cfg.Cluster = &pkg.ClusterConfig{Role: tc.role}
+			}
+			if tc.lock {
+				lock, err := lockDataDir(cfg.DataDir, syscall.LOCK_EX)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+			}
+			cmd := newClusterRecoverCmd()
+			cmd.SetContext(t.Context())
+			if err := cmd.Flags().Set("yes", "true"); err != nil {
+				t.Fatal(err)
+			}
+			err := recoverCluster(cmd, cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || tc.lock && !errors.Is(err, errDataDirLocked) {
+				t.Fatalf("recover: %v; want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestClusterRecoverNonvoter(t *testing.T) {
+	ctx := t.Context()
+	a := makeClusterDaemon(t, "alpha")
+	b := makeClusterDaemon(t, "bravo")
+	st, _, err := openDaemonStore(ctx, a.cfg, a.cfg.NodeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store = st
+	admin := &localClusterAdmin{cfg: a.cfg, st: st, name: a.cfg.NodeName}
+	if err := admin.Init(ctx, a.settings("member")); err != nil {
+		t.Fatal(err)
+	}
+	a.stop()
+	a.start(t)
+	token, err := a.admin.CreateToken(ctx, "member", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enrollClusterNode(ctx, b.cfg, b.settings("member"), a.address, token); err != nil {
+		t.Fatal(err)
+	}
+	b.start(t)
+	if err := a.store.CreateUser(ctx, store.User{ID: "preserved", Name: "preserved", APIKeyHash: "hash-before"}); err != nil {
+		t.Fatal(err)
+	}
+	waitCluster(t, "nonvoter has applied the leader's write", func() bool {
+		_, err := b.store.GetUserByName(ctx, "preserved")
+		return err == nil
+	})
+	if state := b.stack.node.State(); state.IsLeader || !slices.ContainsFunc(state.Servers, func(peer cluster.ServerState) bool {
+		return peer.Name == "bravo" && peer.Suffrage == "nonvoter"
+	}) {
+		t.Fatalf("expected a nonvoting replica before recovery: %+v", state)
+	}
+	b.stop()
+	if err := a.store.CreateUser(ctx, store.User{ID: "missing", Name: "missing", APIKeyHash: "hash-missing"}); err != nil {
+		t.Fatal(err)
+	}
+	a.stop()
+
+	applied := func() uint64 {
+		t.Helper()
+		replica, err := store.OpenClustered(ctx, filepath.Join(b.cfg.DataDir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer replica.Close()
+		index, err := replica.AppliedIndex(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return index
+	}
+	before := applied()
+	cmd := newClusterRecoverCmd()
+	cmd.SetContext(ctx)
+	cmd.SetIn(strings.NewReader("y\n")) // redirected input is not interactive consent
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	t.Run("non-TTY without yes", func(t *testing.T) {
+		if err := recoverCluster(cmd, b.cfg); !errors.Is(err, errAborted) {
+			t.Fatalf("recover without --yes: %v", err)
+		}
+		if _, err := os.Stat(clusterRecoveryPath(b.cfg.DataDir)); !os.IsNotExist(err) {
+			t.Fatalf("unconfirmed recovery armed its marker: %v", err)
+		}
+		if !strings.Contains(output.String(), "Use --yes") {
+			t.Fatalf("missing non-interactive guidance: %s", &output)
+		}
+	})
+
+	output.Reset()
+	if err := cmd.Flags().Set("yes", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverCluster(cmd, b.cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("Local applied index: %d.", before),
+		"alpha\tvoter\t" + a.address,
+		"bravo\tnonvoter\t" + b.address,
+		"committed entries this replica never received are lost",
+	} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("recovery output missing %q: %s", want, &output)
+		}
+	}
+	if after := applied(); after != before {
+		t.Fatalf("offline recover changed applied index from %d to %d", before, after)
+	}
+
+	b.start(t)
+	peers, err := b.admin.List(ctx)
+	if err != nil || len(peers) != 1 || peers[0].Name != "bravo" || peers[0].Address != b.address || peers[0].Suffrage != "voter" || !peers[0].Leader {
+		t.Fatalf("expected bravo to be the only member and leader after recovery: %+v, %v", peers, err)
+	}
+	if _, err := b.store.GetUserByName(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("write never received by survivor should be lost: %v", err)
+	}
+	if _, err := b.store.GetUserByName(ctx, "preserved"); err != nil {
+		t.Fatalf("write on surviving replica was lost: %v", err)
+	}
+	if err := reconcileNodeStorage(ctx, b.cfg.DataDir, b.cfg.NodeName, b.store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(clusterRecoveryPath(b.cfg.DataDir)); !os.IsNotExist(err) {
+		t.Fatalf("completed recovery left its marker: %v", err)
+	}
+	if err := b.store.CreateUser(ctx, store.User{ID: "new", Name: "new", APIKeyHash: "hash-new"}); err != nil {
+		t.Fatalf("recovered leader rejected a write: %v", err)
+	}
+
+	replacement := makeClusterDaemon(t, "alpha")
+	token, err = b.admin.CreateToken(ctx, "member", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enrollClusterNode(ctx, replacement.cfg, replacement.settings("member"), b.address, token); err != nil {
+		t.Fatalf("fresh host could not reuse the removed name: %v", err)
+	}
+	replacement.start(t)
+	waitCluster(t, "replacement replays recovered state and new write", func() bool {
+		_, oldErr := replacement.store.GetUserByName(ctx, "preserved")
+		_, newErr := replacement.store.GetUserByName(ctx, "new")
+		return oldErr == nil && newErr == nil
+	})
 }

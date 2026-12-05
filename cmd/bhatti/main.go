@@ -254,7 +254,9 @@ func runDaemon() {
 			cleanupMemberFiles(cfg)
 			registerTierImages(ctx, cfg, st)
 		}
-		reconcileNodeStorage(ctx, cfg.DataDir, nodeName, st)
+		if err := reconcileNodeStorage(ctx, cfg.DataDir, nodeName, st); err != nil {
+			return err
+		}
 		srv.RecoverSandboxes(ctx)
 		// Queued engine exits must not race the startup store sync.
 		srv.StartLifecycleEvents()
@@ -636,7 +638,7 @@ func cleanupMemberFiles(cfg *pkg.Config) {
 	gcImages(cfg)
 }
 
-func reconcileNodeStorage(ctx context.Context, dataDir, nodeName string, st *store.Store) {
+func reconcileNodeStorage(ctx context.Context, dataDir, nodeName string, st *store.Store) error {
 	if n, err := st.DetachOrphanedPersistentVolumes(ctx, nodeName); err != nil {
 		slog.Warn("volume.orphan_detach_failed", "error", err)
 	} else if n > 0 {
@@ -648,12 +650,17 @@ func reconcileNodeStorage(ctx context.Context, dataDir, nodeName string, st *sto
 	} else if n > 0 {
 		slog.Info("publish.orphans_cleaned", "count", n)
 	}
+	return clearCompletedClusterRecovery(dataDir)
 }
 
 // reconcileOrphanedVolumeFiles walks the volumes directory and removes
 // .ext4 files that have no matching store record. This handles the crash
 // window between store.DeletePersistentVolume and os.Remove.
 func reconcileOrphanedVolumeFiles(ctx context.Context, dataDir, nodeName string, st *store.Store) {
+	// A recovered replica can be missing the creation of a local volume.
+	// Treat an unreadable marker conservatively as well.
+	_, markerErr := os.Lstat(clusterRecoveryPath(dataDir))
+	keepOrphans := !errors.Is(markerErr, os.ErrNotExist)
 	volRoot := filepath.Join(dataDir, "volumes")
 	userDirs, err := os.ReadDir(volRoot)
 	if err != nil {
@@ -681,6 +688,10 @@ func reconcileOrphanedVolumeFiles(ctx context.Context, dataDir, nodeName string,
 				continue
 			}
 			if !exists {
+				if keepOrphans {
+					slog.Warn("cluster.recover.orphan_kept", "path", path)
+					continue
+				}
 				slog.Info("volume.orphan_file_removed", "path", path)
 				if err := os.Remove(path); err != nil {
 					slog.Warn("volume.orphan_file_remove_failed", "path", path, "error", err)

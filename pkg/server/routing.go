@@ -249,7 +249,7 @@ func (s *Server) routeToOwner(next http.Handler) http.Handler {
 			if err != nil || down {
 				// Membership changes must not be bypassed by an existing
 				// keep-alive connection that was authenticated earlier.
-				s.ownerUnavailable(w, r, next, resource, down)
+				s.ownerUnavailable(w, r, next, resource, down || errors.Is(err, store.ErrNotFound))
 				return
 			}
 			if r.Pattern == grantCreateRoute {
