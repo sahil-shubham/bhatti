@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -728,24 +729,34 @@ func TestCLIPublishUnpublish(t *testing.T) {
 	c := setupCLITest(t)
 
 	name := fmt.Sprintf("cli-pub-%d", time.Now().UnixNano()%100000)
-	c.run("create", "--name", name)
+	if _, stderr, code := c.run("create", "--name", name); code != 0 {
+		t.Fatalf("create exit %d: %s", code, stderr)
+	}
 	t.Cleanup(func() { c.run("destroy", name, "-y") })
 
 	startTestListener(t, c, name, 9090)
 
 	// Publish
-	stdout, _, code := c.run("publish", name, "-p", "9090")
+	stdout, stderr, code := c.run("publish", name, "-p", "9090")
 	if code != 0 {
-		t.Fatalf("publish exit %d", code)
+		t.Fatalf("publish exit %d: %s", code, stderr)
 	}
-	if !strings.Contains(stdout, "Published") && !strings.Contains(stdout, "http") {
-		t.Errorf("expected URL in publish output: %q", stdout)
+	if strings.Contains(stderr, "Publishing requires a custom domain.") {
+		t.Skip("bhatti test server has no public proxy configured")
+	}
+	rawURL, _ := strings.CutPrefix(strings.TrimSpace(stdout), "Published: ")
+	published, err := url.Parse(rawURL)
+	if err != nil || published.Host == "" || (published.Scheme != "http" && published.Scheme != "https") {
+		t.Fatalf("expected a public HTTP(S) URL in publish output: %q", stdout)
 	}
 
 	// Unpublish
-	stdout, _, code = c.run("unpublish", name, "-p", "9090")
+	stdout, stderr, code = c.run("unpublish", name, "-p", "9090")
 	if code != 0 {
-		t.Fatalf("unpublish exit %d", code)
+		t.Fatalf("unpublish exit %d: %s", code, stderr)
+	}
+	if strings.TrimSpace(stdout) != "Unpublished port 9090" {
+		t.Errorf("unexpected unpublish output: %q", stdout)
 	}
 }
 
@@ -769,28 +780,6 @@ func TestCLIShareRevoke(t *testing.T) {
 	_, _, code = c.run("share", name, "--revoke")
 	if code != 0 {
 		t.Fatalf("share --revoke exit %d", code)
-	}
-}
-
-func TestCLIAdminStatus(t *testing.T) {
-	c := setupCLITest(t)
-
-	stdout, _, code := c.run("admin", "status")
-	if code != 0 {
-		t.Fatalf("admin status exit %d", code)
-	}
-	if stdout == "" {
-		t.Error("admin status returned empty output")
-	}
-
-	// JSON
-	stdout, _, code = c.run("--json", "admin", "status")
-	if code != 0 {
-		t.Fatalf("admin status --json exit %d", code)
-	}
-	var status map[string]interface{}
-	if err := json.Unmarshal([]byte(stdout), &status); err != nil {
-		t.Fatalf("json parse: %v\nraw: %s", err, stdout)
 	}
 }
 

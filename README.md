@@ -343,6 +343,16 @@ Full docs live at **[bhatti.sh](https://bhatti.sh)** — that's the canonical re
 | **[API Reference](https://bhatti.sh/docs/reference/api/)** | REST/WebSocket endpoints |
 | **[Testing](https://bhatti.sh/docs/contributing/testing/)** | 11K lines of tests, zero mocks for VM tests |
 
+CLI integration tests can create and delete resources. They skip unless you
+explicitly point them at a non-production daemon with `BHATTI_TEST_URL` and
+`BHATTI_TEST_TOKEN`. They ignore your usual CLI config and `BHATTI_URL` /
+`BHATTI_TOKEN`.
+
+```bash
+BHATTI_TEST_URL=http://127.0.0.1:8080 BHATTI_TEST_TOKEN="$test_token" \
+  go test -count=1 ./cmd/bhatti/
+```
+
 ## Requirements
 
 **Self-host:** Linux (aarch64 or x86_64) with KVM (`/dev/kvm`) **or** macOS on

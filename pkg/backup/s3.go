@@ -171,10 +171,10 @@ func (s *S3) objectURL(key string) string {
 // --- XML response types ---
 
 type listBucketResult struct {
-	XMLName               xml.Name       `xml:"ListBucketResult"`
-	Contents              []s3Object     `xml:"Contents"`
-	IsTruncated           bool           `xml:"IsTruncated"`
-	NextContinuationToken string         `xml:"NextContinuationToken"`
+	XMLName               xml.Name   `xml:"ListBucketResult"`
+	Contents              []s3Object `xml:"Contents"`
+	IsTruncated           bool       `xml:"IsTruncated"`
+	NextContinuationToken string     `xml:"NextContinuationToken"`
 }
 
 type s3Object struct {

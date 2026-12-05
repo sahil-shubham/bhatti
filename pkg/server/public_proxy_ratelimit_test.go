@@ -321,8 +321,8 @@ func TestExtractIP(t *testing.T) {
 		{"[::1]:8080", "::1"},
 		{"[2001:db8::1]:443", "2001:db8::1"},
 		{"192.168.1.1:443", "192.168.1.1"},
-		{"1.2.3.4", "1.2.3.4"},   // bare IP, no port
-		{"::1", "::1"},            // bare IPv6, no brackets/port
+		{"1.2.3.4", "1.2.3.4"}, // bare IP, no port
+		{"::1", "::1"},         // bare IPv6, no brackets/port
 	}
 	for _, tt := range tests {
 		got := extractIP(tt.input)

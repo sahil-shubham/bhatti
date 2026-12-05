@@ -97,6 +97,72 @@ func TestLocalAdminCLIFreshServerBootstrap(t *testing.T) {
 	}
 }
 
+func TestUserCLIJSONLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	cliEndpointFixture(t, fmt.Sprintf("data_dir: %q\n", dir))
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.Flags().Bool("json", true, "")
+	cmd.Flags().Bool("yes", true, "")
+	cmd.Flags().String("name", "alice", "")
+	cmd.Flags().Int("max-sandboxes", 5, "")
+	cmd.Flags().Int("max-cpus", 4, "")
+	cmd.Flags().Int("max-memory", 4096, "")
+
+	run := func(command *cobra.Command, result any, args ...string) string {
+		t.Helper()
+		var err error
+		out := captureStdout(t, func() { err = command.RunE(cmd, args) })
+		if err != nil {
+			t.Fatalf("user %s: %v", command.Name(), err)
+		}
+		if err := json.Unmarshal([]byte(out), result); err != nil {
+			t.Fatalf("user %s --json did not return valid JSON: %v", command.Name(), err)
+		}
+		return out
+	}
+	type credential struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		SubnetIndex int    `json:"subnet_index"`
+		APIKey      string `json:"api_key"`
+	}
+	keyPattern := regexp.MustCompile(`^bht_[0-9a-f]{64}$`)
+	var created credential
+	out := run(userCreateCmd, &created)
+	if created.ID == "" || created.Name != "alice" || created.SubnetIndex < 1 ||
+		!keyPattern.MatchString(created.APIKey) || strings.Count(out, created.APIKey) != 1 {
+		t.Fatal("user create --json must identify the new user and disclose one API key")
+	}
+
+	var users []store.User
+	out = run(userListCmd, &users)
+	if len(users) != 1 || users[0].ID != created.ID ||
+		strings.Contains(out, `"api_key"`) || strings.Contains(out, created.APIKey) {
+		t.Fatal("user list --json must include the new user without its API key")
+	}
+
+	var rotated credential
+	out = run(userRotateKeyCmd, &rotated, "alice")
+	if rotated.ID != created.ID || rotated.Name != created.Name || rotated.SubnetIndex != created.SubnetIndex ||
+		!keyPattern.MatchString(rotated.APIKey) || rotated.APIKey == created.APIKey ||
+		strings.Count(out, rotated.APIKey) != 1 || strings.Contains(out, created.APIKey) {
+		t.Fatal("user rotate-key --json must disclose only the replacement API key")
+	}
+
+	var deleted struct {
+		Status string `json:"status"`
+	}
+	run(userDeleteCmd, &deleted, "alice")
+	if deleted.Status != "deleted" {
+		t.Fatalf("user delete --json status = %q, want deleted", deleted.Status)
+	}
+	run(userListCmd, &users)
+	if len(users) != 0 {
+		t.Fatal("deleted user was still listed")
+	}
+}
+
 func TestLocalAdminCLIUsesLockedDaemon(t *testing.T) {
 	dir := shortSocketDir(t)
 	lock, err := lockDataDir(dir, syscall.LOCK_EX)

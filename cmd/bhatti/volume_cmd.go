@@ -146,10 +146,10 @@ func init() {
 // --- volume clone (B11) ---
 
 var volumeCloneCmd = &cobra.Command{
-	Use:   "clone <source-volume> --name <new-name>",
-	Short: "Clone a volume (point-in-time copy)",
+	Use:     "clone <source-volume> --name <new-name>",
+	Short:   "Clone a volume (point-in-time copy)",
 	Example: `  bhatti volume clone workspace --name workspace-backup`,
-	Args: exactArgs(1),
+	Args:    exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name, _ := cmd.Flags().GetString("name")
 		if name == "" {

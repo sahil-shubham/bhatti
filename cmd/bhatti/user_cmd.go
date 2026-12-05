@@ -57,6 +57,10 @@ var userCreateCmd = &cobra.Command{
 		}); err != nil {
 			return err
 		}
+		if isJSON(cmd) {
+			outputJSON(user)
+			return nil
+		}
 
 		fmt.Printf("User created:\n")
 		fmt.Printf("  ID:       %s\n", user.ID)
@@ -125,6 +129,10 @@ var userDeleteCmd = &cobra.Command{
 		}); err != nil {
 			return err
 		}
+		if isJSON(cmd) {
+			outputJSON(map[string]string{"status": "deleted"})
+			return nil
+		}
 		fmt.Printf("deleted user %q\n", args[0])
 		return nil
 	},
@@ -144,6 +152,10 @@ var userRotateKeyCmd = &cobra.Command{
 			return err
 		}); err != nil {
 			return err
+		}
+		if isJSON(cmd) {
+			outputJSON(user)
+			return nil
 		}
 
 		fmt.Printf("API key rotated for %q\n", args[0])
@@ -274,36 +286,4 @@ func unixAdminJSON(ctx context.Context, socket, method, path string, body, resul
 		return json.NewDecoder(resp.Body).Decode(result)
 	}
 	return nil
-}
-
-// openLocalStore opens SQLite for the diagnostics under `bhatti admin`.
-//
-// Resolution order for data_dir:
-//  1. --data-dir flag (explicit)
-//  2. config file's data_dir field (from LoadConfig)
-//  3. ~/.bhatti (default)
-//
-// On a server, LoadConfig finds /etc/bhatti/config.yaml which has
-// data_dir: /var/lib/bhatti, so the correct state.db is used without
-// any hardcoded fallbacks.
-func openLocalStore(ctx context.Context) *store.Store {
-	// Check --data-dir flag first
-	dataDir, _ := rootCmd.PersistentFlags().GetString("data-dir")
-
-	if dataDir == "" {
-		cfg, err := pkg.LoadConfig()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "load config: %v\n", err)
-			os.Exit(1)
-		}
-		dataDir = cfg.DataDir
-	}
-
-	dbPath := filepath.Join(dataDir, "state.db")
-	st, err := store.New(ctx, dbPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "open store %s: %v\n", dbPath, err)
-		os.Exit(1)
-	}
-	return st
 }

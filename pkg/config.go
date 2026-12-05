@@ -317,7 +317,7 @@ func invokingUserHome() string {
 // sudo, or nil otherwise. Handy when callers need uid/gid for chown.
 func invokingUser() *user.User {
 	name := os.Getenv("SUDO_USER")
-	if name == "" || name == "root" {
+	if name == "" {
 		return nil
 	}
 	u, err := user.Lookup(name)

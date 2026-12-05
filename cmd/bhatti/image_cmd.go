@@ -16,7 +16,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-
 // --- image ---
 
 var imageCmd = &cobra.Command{
@@ -95,7 +94,7 @@ the image and converts it to an ext4 rootfs for 'bhatti create --image'.`,
 	Example: `  bhatti image pull python:3.12
   bhatti image pull ubuntu:24.04 --name ubuntu
   bhatti image pull node:22-slim --name node-22`,
-	Args:  exactArgs(1),
+	Args: exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		setupTiming(cmd)
 		defer printTiming()
@@ -186,7 +185,7 @@ the image and converts it to an ext4 rootfs for 'bhatti create --image'.`,
 var imageSaveCmd = &cobra.Command{
 	Use:               "save <sandbox-id|name>",
 	Short:             "Save a sandbox's rootfs as an image",
-	Example: `  bhatti image save dev --name my-custom-env`,
+	Example:           `  bhatti image save dev --name my-custom-env`,
 	Args:              exactArgs(1),
 	ValidArgsFunction: completeSandboxNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -325,7 +324,9 @@ For raw tarballs (no Docker needed), use --tar:
 		defer resp.Body.Close()
 
 		if resp.StatusCode >= 400 {
-			var errBody struct{ Error string `json:"error"` }
+			var errBody struct {
+				Error string `json:"error"`
+			}
 			json.NewDecoder(resp.Body).Decode(&errBody)
 			return fmt.Errorf("%s: %s", resp.Status, errBody.Error)
 		}
@@ -422,10 +423,10 @@ var imageShareCmd = &cobra.Command{
 }
 
 var imageUnshareCmd = &cobra.Command{
-	Use:   "unshare <image-name>",
-	Short: "Revoke image access from users on the server",
+	Use:     "unshare <image-name>",
+	Short:   "Revoke image access from users on the server",
 	Example: `  sudo bhatti image unshare spc-golden --user sumo`,
-	Args: exactArgs(1),
+	Args:    exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		imageName := args[0]
 		users, _ := cmd.Flags().GetStringSlice("user")
@@ -444,4 +445,3 @@ var imageUnshareCmd = &cobra.Command{
 		return nil
 	},
 }
-

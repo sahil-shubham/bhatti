@@ -15,10 +15,10 @@ func TestValidateLabel_AcceptsCommonShapes(t *testing.T) {
 		{"pool", "workers"},
 		{"env", "prod"},
 		{"team-a", "platform"},
-		{"app.kubernetes.io/name", "myapp"},   // namespaced
-		{"version", "v1.2.3"},                  // dots in value
-		{"experimental", ""},                   // empty value (boolean)
-		{"a", "b"},                             // single char
+		{"app.kubernetes.io/name", "myapp"}, // namespaced
+		{"version", "v1.2.3"},               // dots in value
+		{"experimental", ""},                // empty value (boolean)
+		{"a", "b"},                          // single char
 		{"a_b.c-d", "x.y_z-1"},
 	}
 	for _, tc := range ok {

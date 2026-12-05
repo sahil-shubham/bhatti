@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -121,6 +122,22 @@ krucible_base_image. The daemon also runs it at startup.`,
 	},
 }
 
+// A diagnostic is not a server bootstrap. Both SQLite constructors can
+// create a database, so require the server's state before opening either.
+func adminReadDataDir() (string, error) {
+	dir, err := adminDataDir()
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.db")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("no bhatti daemon or state database in %s; run this command on the bhatti server with sudo", dir)
+		}
+		return "", err
+	}
+	return dir, nil
+}
+
 // --- admin status ---
 
 var adminStatusCmd = &cobra.Command{
@@ -128,7 +145,7 @@ var adminStatusCmd = &cobra.Command{
 	Short: "One-shot system overview",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
-		dataDir, err := adminDataDir()
+		dataDir, err := adminReadDataDir()
 		if err != nil {
 			return err
 		}
@@ -263,7 +280,14 @@ var adminEventsCmd = &cobra.Command{
 	Use:   "events",
 	Short: "Query event log",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		st := openLocalStore(cmd.Context())
+		dataDir, err := adminReadDataDir()
+		if err != nil {
+			return err
+		}
+		st, err := store.New(cmd.Context(), filepath.Join(dataDir, "state.db"))
+		if err != nil {
+			return err
+		}
 		defer st.Close()
 
 		f := store.EventFilter{}
@@ -333,7 +357,7 @@ var adminMetricsCmd = &cobra.Command{
 	Use:   "metrics",
 	Short: "Query metrics snapshots",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		dataDir, err := adminDataDir()
+		dataDir, err := adminReadDataDir()
 		if err != nil {
 			return err
 		}
@@ -618,5 +642,3 @@ func fmtCount(n int64) string {
 	}
 	return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
 }
-
-

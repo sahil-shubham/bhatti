@@ -5,20 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/sahil-shubham/bhatti/pkg"
 	"github.com/sahil-shubham/bhatti/pkg/store"
 )
 
-// cliTest holds the test server + helpers for CLI integration tests.
-// The CLI binary talks to a real bhatti HTTP server — either local or remote
-// via Cloudflare tunnel. Config is loaded from ~/.bhatti/config.yaml.
+// cliTest runs integration commands against an explicitly selected daemon.
 type cliTest struct {
 	t       *testing.T
 	bhatti  string // path to bhatti binary
@@ -26,14 +25,24 @@ type cliTest struct {
 	token   string // auth token
 }
 
-// run executes a bhatti CLI command and returns stdout, stderr, exit code.
-func (c *cliTest) run(args ...string) (stdout, stderr string, exitCode int) {
-	c.t.Helper()
+func (c *cliTest) command(args ...string) *exec.Cmd {
 	cmd := exec.Command(c.bhatti, args...)
 	cmd.Env = append(os.Environ(),
+		// Don't even load the caller's config: CLI commands can consult
+		// settings other than the URL and token, such as local data paths.
+		"HOME="+filepath.Dir(c.bhatti),
+		"SUDO_USER=",
+		"BHATTI_CONFIG="+filepath.Join(filepath.Dir(c.bhatti), "config.yaml"),
 		"BHATTI_URL="+c.baseURL,
 		"BHATTI_TOKEN="+c.token,
 	)
+	return cmd
+}
+
+// run executes a bhatti CLI command and returns stdout, stderr, exit code.
+func (c *cliTest) run(args ...string) (stdout, stderr string, exitCode int) {
+	c.t.Helper()
+	cmd := c.command(args...)
 	var outBuf, errBuf strings.Builder
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -63,55 +72,35 @@ func (c *cliTest) runJSON(v any, args ...string) (exitCode int) {
 	return code
 }
 
-// setupCLITest builds the bhatti binary in a temp dir and loads connection
-// config from ~/.bhatti/config.yaml (api_url + auth_token). This lets CLI
-// tests run from any machine — the dev laptop, CI, or on the server itself.
-//
-// Skip conditions:
-//   - No config file with api_url + auth_token → skip (no daemon to test against)
-//   - Daemon unreachable → skip
+// setupCLITest requires explicit opt-in because these tests create and delete
+// resources. Never infer the test target from regular CLI settings.
 func setupCLITest(t *testing.T) *cliTest {
 	t.Helper()
 
-	// Load config — same file the real CLI uses
-	cfg, err := pkg.LoadConfig()
-	if err != nil || cfg == nil {
-		t.Skip("no bhatti config found")
-	}
-
-	baseURL := cfg.APIURL
-	token := cfg.AuthToken
-
-	// Allow env var overrides for CI
-	if v := os.Getenv("BHATTI_URL"); v != "" {
-		baseURL = v
-	}
-	if v := os.Getenv("BHATTI_TOKEN"); v != "" {
-		token = v
-	}
-
+	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("BHATTI_TEST_URL")), "/")
+	token := os.Getenv("BHATTI_TEST_TOKEN")
 	if baseURL == "" || token == "" {
-		t.Skip("bhatti config missing api_url or auth_token")
+		t.Skip("set BHATTI_TEST_URL and BHATTI_TEST_TOKEN for a non-production bhatti daemon to run CLI integration tests")
 	}
 
 	// Verify daemon is reachable
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, _ := http.NewRequest("GET", baseURL+"/health", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/health", nil)
+	if err != nil || req.URL.Host == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		t.Fatal("BHATTI_TEST_URL must be a valid HTTP(S) URL")
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Skipf("bhatti daemon not reachable at %s: %v", baseURL, err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		t.Skipf("bhatti daemon unhealthy: %d", resp.StatusCode)
 	}
 
-	// Build the binary from source (tests the actual compiled code)
-	binPath := filepath.Join(t.TempDir(), "bhatti")
-	build := exec.Command("go", "build", "-o", binPath, "./cmd/bhatti/")
-	build.Dir = projectRoot(t)
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build bhatti: %s\n%v", out, err)
+	binPath := buildBhatti(t)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(binPath), "config.yaml"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	return &cliTest{
@@ -119,6 +108,42 @@ func setupCLITest(t *testing.T) *cliTest {
 		bhatti:  binPath,
 		baseURL: baseURL,
 		token:   token,
+	}
+}
+
+func TestCLIIntegrationRequiresOptIn(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	cliEndpointFixture(t, fmt.Sprintf("api_url: %q\nauth_token: fake-config-token\n", srv.URL))
+
+	t.Setenv("BHATTI_TEST_URL", "")
+	t.Setenv("BHATTI_TEST_TOKEN", "")
+	t.Run("configured CLI", func(t *testing.T) {
+		setupCLITest(t)
+		t.Error("live test should skip without BHATTI_TEST_URL and BHATTI_TEST_TOKEN")
+	})
+	t.Run("ordinary CLI environment", func(t *testing.T) {
+		t.Setenv("BHATTI_URL", srv.URL)
+		t.Setenv("BHATTI_TOKEN", "fake-environment-token")
+		setupCLITest(t)
+		t.Error("live test should not opt in through BHATTI_URL and BHATTI_TOKEN")
+	})
+	t.Run("missing explicit token", func(t *testing.T) {
+		t.Setenv("BHATTI_TEST_URL", srv.URL)
+		setupCLITest(t)
+		t.Error("live test should not fetch a token from CLI configuration")
+	})
+	t.Run("missing explicit URL", func(t *testing.T) {
+		t.Setenv("BHATTI_TEST_TOKEN", "fake-explicit-token")
+		setupCLITest(t)
+		t.Error("live test should not fetch a URL from CLI configuration")
+	})
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("live tests made %d HTTP requests without explicit test credentials", got)
 	}
 }
 
@@ -288,8 +313,7 @@ func TestCLIFileWriteRead(t *testing.T) {
 
 	// Write via stdin piped to the binary
 	content := "hello from cli file write"
-	cmd := exec.Command(c.bhatti, "file", "write", "cli-test-file", "/workspace/test.txt")
-	cmd.Env = append(os.Environ(), "BHATTI_URL="+c.baseURL, "BHATTI_TOKEN="+c.token)
+	cmd := c.command("file", "write", "cli-test-file", "/workspace/test.txt")
 	cmd.Stdin = strings.NewReader(content)
 	var outBuf strings.Builder
 	cmd.Stdout = &outBuf
@@ -631,7 +655,7 @@ func TestCompareVersions(t *testing.T) {
 		{"0.3.0", "0.4.0", -1},
 		{"0.4.0", "0.4.1", -1},
 		{"v1.2.3", "v1.2.4", -1},
-		{"0.4", "0.4.0", 0},   // missing patch = 0
+		{"0.4", "0.4.0", 0}, // missing patch = 0
 		{"0.4", "0.4.1", -1},
 	}
 	for _, tt := range tests {
@@ -641,5 +665,3 @@ func TestCompareVersions(t *testing.T) {
 		}
 	}
 }
-
-
