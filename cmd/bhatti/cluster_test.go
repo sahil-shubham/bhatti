@@ -164,6 +164,14 @@ func TestClusterLifecycle(t *testing.T) {
 		sb, err := b.store.GetSandboxByID(ctx, "imported")
 		return err == nil && sb.Node == "alpha"
 	})
+	// With one voter and no witness, promoting bravo would make every write need both machines. It must stay a
+	// non-voting replica past the soak until a third voter can follow it.
+	time.Sleep(5 * time.Second)
+	if !slices.ContainsFunc(a.stack.node.State().Servers, func(s cluster.ServerState) bool {
+		return s.Name == "bravo" && s.Suffrage == "nonvoter"
+	}) {
+		t.Fatal("a lone member was promoted to a two-voter cluster")
+	}
 
 	_, csr, err := transport.NewNodeKey("imposter")
 	if err != nil {

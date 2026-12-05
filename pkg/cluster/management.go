@@ -98,7 +98,8 @@ func (n *Node) RunAutopromotion(ctx context.Context, st *store.Store) {
 			continue
 		}
 		reserve := pendingWitnesses(state, members)
-		var candidate string
+		// Witnesses first: they exist to complete a voter majority.
+		var witnesses, ready []string
 		for _, peer := range state.Servers {
 			if peer.Suffrage != nonvoterSuffrage {
 				delete(caughtUp, peer.Name)
@@ -116,21 +117,30 @@ func (n *Node) RunAutopromotion(ctx context.Context, st *store.Store) {
 			}
 			if members[i].Role == witnessRole {
 				if progress.index >= state.AppliedIndex {
-					candidate = peer.Name
-					break
+					witnesses = append(witnesses, peer.Name)
 				}
 				continue
 			}
 			now := time.Now()
 			if since, ok := caughtUp[peer.Name]; !ok {
 				caughtUp[peer.Name] = now
-			} else if candidate == "" && now.Sub(since) >= promotionSoak {
-				candidate = peer.Name
+			} else if now.Sub(since) >= promotionSoak {
+				ready = append(ready, peer.Name)
 			}
 		}
-		if candidate == "" || n.raft.State() != raft.Leader || n.raft.CurrentTerm() != state.Term {
+		ready = append(witnesses, ready...)
+		// An even number of voters tolerates no more failures than one fewer and needs one more machine for every
+		// write: two voters stop writing when either is down, where one voter only needs itself. So promote toward
+		// the largest odd count the ready replicas can reach; a lone ready member stays a non-voting replica until a
+		// witness or another member arrives. Promotions run one per tick, so 1→3 passes through 2 for one interval.
+		target := min(voters+len(ready), n.maxVoters)
+		if target%2 == 0 {
+			target--
+		}
+		if voters >= target || n.raft.State() != raft.Leader || n.raft.CurrentTerm() != state.Term {
 			continue
 		}
+		candidate := ready[0]
 		attempt, cancel := context.WithTimeout(ctx, rpcTimeout)
 		_, err = n.runLeader(attempt, rpcRequest{Op: opPromote, Name: candidate})
 		cancel()
