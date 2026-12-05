@@ -65,6 +65,23 @@ address in the server config and does not provide TLS; do not expose it to
 untrusted networks. The CLI-only install needs a reachable remote API endpoint
 and an API key (`bhatti setup --url ... --token ...`); it does not open one.
 
+### Daemon probes
+
+Use unauthenticated `GET /health` to decide whether to send traffic to an API
+address. In a cluster it returns HTTP 200 only while the member has recent
+leader contact (within five seconds) and its replica is caught up; otherwise it
+returns HTTP 503. On a standalone daemon it remains a liveness check.
+
+Use unauthenticated `GET /live` to check whether the daemon is running,
+regardless of cluster connectivity. Probe over the local Unix control socket
+to keep checking liveness when a partitioned member stops accepting new TCP
+connections on its public addresses.
+
+If another serving member can take over, a member that loses leader contact
+for ten seconds closes its public TCP listeners to new connections. Existing
+streams continue. `sudo bhatti cluster ls` reports both members marked down
+and public listeners fenced.
+
 ### Forward local ports into a sandbox
 
 `bhatti forward <sandbox> <port-spec>... [--address 127.0.0.1]` binds TCP
