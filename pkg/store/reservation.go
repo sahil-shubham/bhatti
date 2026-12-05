@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Reservation carries the boot identity and the limits checked by admission.
@@ -40,14 +41,12 @@ func (*SandboxCapacityUnavailable) Error() string { return "node capacity unavai
 // transaction mode). Different requests cannot admit against the same name,
 // quota slot or capacity, and the engine never runs under the write lock.
 func (s *Store) ReserveSandbox(ctx context.Context, r Reservation) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.propose(ctx, cmdReserveSandbox, commandV1, r, nil)
+}
 
+func applyReserveSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Reservation) error {
 	var id, status string
-	err = tx.QueryRowContext(ctx, `SELECT id, status FROM sandboxes
+	err := tx.QueryRowContext(ctx, `SELECT id, status FROM sandboxes
 		WHERE created_by = ? AND name = ? AND status != 'destroyed'`, r.UserID, r.Name).Scan(&id, &status)
 	if err == nil {
 		return &SandboxNameConflict{Name: r.Name, ID: id, Creating: status == "creating"}
@@ -90,12 +89,14 @@ func (s *Store) ReserveSandbox(ctx context.Context, r Reservation) error {
 	if err != nil {
 		return classify(err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // SandboxReservationPending checks the specific reservation a caller lost to.
 // A read avoids competing with that boot's commit for SQLite's writer lock.
 func (s *Store) SandboxReservationPending(ctx context.Context, id string) (bool, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	var pending bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes WHERE id = ? AND status = 'creating')`, id).Scan(&pending)
 	return pending, err
@@ -105,39 +106,46 @@ func (s *Store) SandboxReservationPending(ctx context.Context, id string) (bool,
 // it became visible, as the pre-reservation insert did. The admitted owner,
 // name and resources stay the same.
 func (s *Store) CommitSandbox(ctx context.Context, sb *Sandbox) error {
+	var createdAt time.Time
+	if err := s.propose(ctx, cmdCommitSandbox, commandV1, newSandboxBootArgs(sb), &createdAt); err != nil {
+		return err
+	}
+	sb.CreatedAt = createdAt
+	return nil
+}
+
+func applyCommitSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, sb sandboxBootArgs) (time.Time, error) {
 	labelsJSON, err := marshalLabels(sb.Labels)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	meta := string(sb.EngineMeta)
 	if meta == "" {
 		meta = "{}"
 	}
 	createdAt := now(ctx)
-	res, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET template_id = ?, engine_id = ?,
+	res, err := tx.ExecContext(ctx, `UPDATE sandboxes SET template_id = ?, engine_id = ?,
 		status = ?, ip = ?, engine_meta_json = ?, created_at = ?, keep_hot = ?,
 		disk_size_mb = ?, image = ?, labels = ?, net_policy = ?, has_init = ?
 		WHERE id = ? AND status = 'creating'`, sb.TemplateID, sb.EngineID, sb.Status, sb.IP,
 		meta, createdAt, sb.KeepHot, sb.DiskSizeMB, sb.Image, labelsJSON, string(sb.NetPolicy), sb.HasInit, sb.ID)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return wrap(ErrNotFound, "sandbox reservation %q not found", sb.ID)
+		return time.Time{}, wrap(ErrNotFound, "sandbox reservation %q not found", sb.ID)
 	}
-	sb.CreatedAt = createdAt
-	return nil
+	return createdAt, nil
 }
 
 // ReleaseSandbox only removes an uncommitted row. Its attachments and boot
 // credentials go in the same transaction so neither a second create nor a
 // crash can leave them behind under a nonexistent sandbox ID.
 func (s *Store) ReleaseSandbox(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.propose(ctx, cmdReleaseSandbox, commandV1, id, nil)
+}
+
+func applyReleaseSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, id string) error {
 	res, err := tx.ExecContext(ctx, `DELETE FROM sandboxes WHERE id = ? AND status = 'creating'`, id)
 	if err != nil {
 		return err
@@ -150,5 +158,5 @@ func (s *Store) ReleaseSandbox(ctx context.Context, id string) error {
 			return fmt.Errorf("release sandbox: delete %s: %w", table, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }

@@ -10,6 +10,18 @@ import (
 )
 
 func TestConcurrentSandboxReservations(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		open func(*testing.T) *Store
+	}{
+		{name: "local", open: testStore},
+		{name: "replicated", open: testReplicatedStore},
+	} {
+		t.Run(mode.name, func(t *testing.T) { testConcurrentSandboxReservations(t, mode.open) })
+	}
+}
+
+func testConcurrentSandboxReservations(t *testing.T, open func(*testing.T) *Store) {
 	for _, tc := range []struct {
 		name  string
 		quota bool
@@ -18,7 +30,7 @@ func TestConcurrentSandboxReservations(t *testing.T) {
 		{name: "last quota slot", quota: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := testStore(t)
+			s := open(t)
 			limit := 20
 			if tc.quota {
 				limit = 2
@@ -67,7 +79,11 @@ func TestConcurrentSandboxReservations(t *testing.T) {
 }
 
 func TestSandboxReservationBudget(t *testing.T) {
-	s := testStore(t)
+	t.Run("local", func(t *testing.T) { testSandboxReservationBudget(t, testStore(t)) })
+	t.Run("replicated", func(t *testing.T) { testSandboxReservationBudget(t, testReplicatedStore(t)) })
+}
+
+func testSandboxReservationBudget(t *testing.T, s *Store) {
 	ctx := t.Context()
 	for _, sb := range []Sandbox{
 		{ID: "legacy", Name: "legacy", Status: "running", CPUs: 2, MemoryMB: 768},
@@ -119,7 +135,11 @@ func TestSandboxReservationBudget(t *testing.T) {
 }
 
 func TestReservationOnlyVisibleAfterCommit(t *testing.T) {
-	s := testStore(t)
+	t.Run("local", func(t *testing.T) { testReservationOnlyVisibleAfterCommit(t, testStore(t)) })
+	t.Run("replicated", func(t *testing.T) { testReservationOnlyVisibleAfterCommit(t, testReplicatedStore(t)) })
+}
+
+func testReservationOnlyVisibleAfterCommit(t *testing.T, s *Store) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	ctx := WithTime(t.Context(), at)
 	r := Reservation{ID: "pending", UserID: "owner", Name: "example", Node: "self", EngineID: "boot", CPUs: 2, MemoryMB: 1024, MaxSandboxes: 5}

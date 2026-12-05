@@ -30,12 +30,22 @@ const eventTimeLayout = "2006-01-02T15:04:05.000Z"
 // deletion can remove the sandbox before this transaction runs. The lookup is
 // only a fallback for callers that know the sandbox ID but not its owner.
 func (s *Store) InsertEvents(ctx context.Context, events []Event) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+	// Marshal metadata at the origin so numbers and custom JSON encodings
+	// don't round-trip through map[string]any on each replica.
+	args := make([]insertEventArgs, len(events))
+	for i, e := range events {
+		meta, err := json.Marshal(e.Meta)
+		if err != nil {
+			meta = []byte(`{"error":"marshal_failed"}`)
+		}
+		args[i] = insertEventArgs{Type: e.Type, UserID: e.UserID, SandboxID: e.SandboxID, Meta: string(meta)}
 	}
-	defer tx.Rollback()
+	return s.propose(ctx, cmdInsertEvents, commandV1, args, nil)
+}
 
+type insertEventArgs struct{ Type, UserID, SandboxID, Meta string }
+
+func applyInsertEvents(ctx context.Context, tx *sql.Tx, _ CommandHeader, events []insertEventArgs) error {
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO events (type, user_id, sandbox_id, meta, ts) VALUES (?1,
 		CASE WHEN ?2 != '' OR ?3 = '' THEN ?2
 		ELSE COALESCE((SELECT created_by FROM sandboxes WHERE id = ?3 AND status != 'creating'), '') END,
@@ -47,16 +57,12 @@ func (s *Store) InsertEvents(ctx context.Context, events []Event) error {
 
 	ts := now(ctx).Format(eventTimeLayout)
 	for _, e := range events {
-		metaJSON, err := json.Marshal(e.Meta)
-		if err != nil {
-			metaJSON = []byte(`{"error":"marshal_failed"}`)
-		}
-		if _, err := stmt.ExecContext(ctx, e.Type, e.UserID, e.SandboxID, string(metaJSON), ts); err != nil {
+		if _, err := stmt.ExecContext(ctx, e.Type, e.UserID, e.SandboxID, e.Meta, ts); err != nil {
 			return fmt.Errorf("insert event %s: %w", e.Type, err)
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 // EventFilter specifies query criteria for listing events.
@@ -101,6 +107,9 @@ func (s *Store) QueryEvents(ctx context.Context, f EventFilter) ([]Event, error)
 	if len(conditions) > 0 {
 		where = "WHERE " + strings.Join(conditions, " AND ")
 	}
+
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 
 	if f.CountOnly {
 		var count int
@@ -182,6 +191,9 @@ func (s *Store) EventsAfter(ctx context.Context, q EventQuery) (EventPage, error
 	if q.Limit <= 0 {
 		return EventPage{}, fmt.Errorf("store: events limit %d, want positive", q.Limit)
 	}
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+
 	// ReadOnly bypasses the store's immediate-write transaction mode. Bounds
 	// and rows must share a snapshot without excluding concurrent writers.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -242,6 +254,8 @@ const eventIDBoundsSQL = `SELECT COALESCE((SELECT MIN(id) FROM events), 0), COAL
 // there is none. Ids below oldest are gone: retention deletes from the old end,
 // and the ids of deleted rows are not handed out again.
 func (s *Store) EventIDBounds(ctx context.Context) (oldest, newest int64, err error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	err = s.db.QueryRowContext(ctx, eventIDBoundsSQL).Scan(&oldest, &newest)
 	return oldest, newest, err
 }
@@ -249,6 +263,8 @@ func (s *Store) EventIDBounds(ctx context.Context) (oldest, newest int64, err er
 // NewestEventID checks the live edge with one primary-key seek, independent of
 // the history size. It also observes commits made through other Store handles.
 func (s *Store) NewestEventID(ctx context.Context) (int64, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	var newest int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&newest)
 	return newest, err
@@ -271,8 +287,14 @@ func (s *Store) CountEvents(ctx context.Context, f EventFilter) (int, error) {
 
 // PurgeOldEvents deletes events older than the given duration.
 func (s *Store) PurgeOldEvents(ctx context.Context, retention time.Duration) (int64, error) {
+	var n int64
+	err := s.propose(ctx, cmdPurgeOldEvents, commandV1, retention, &n)
+	return n, err
+}
+
+func applyPurgeOldEvents(ctx context.Context, tx *sql.Tx, _ CommandHeader, retention time.Duration) (int64, error) {
 	cutoff := now(ctx).Add(-retention).Format(eventTimeLayout)
-	res, err := s.db.ExecContext(ctx, "DELETE FROM events WHERE ts < ?", cutoff)
+	res, err := tx.ExecContext(ctx, "DELETE FROM events WHERE ts < ?", cutoff)
 	if err != nil {
 		return 0, err
 	}

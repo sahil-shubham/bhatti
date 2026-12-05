@@ -22,13 +22,26 @@ type User struct {
 }
 
 func (s *Store) CreateUser(ctx context.Context, u User) error {
-	return insertUser(ctx, s.db, u)
+	a := newUserArgs(u)
+	a.SubnetIndex, a.CreatedAt = u.SubnetIndex, commandSQLiteTime(u.CreatedAt)
+	return s.propose(ctx, cmdCreateUser, commandV1, a, nil)
 }
 
-func insertUser(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, u User) error {
-	_, err := db.ExecContext(
+type userArgs struct {
+	ID, Name, APIKeyHash, CreatedAt                        string
+	MaxSandboxes, MaxCPUsPerSandbox, MaxMemoryMBPerSandbox int
+	SubnetIndex                                            int
+}
+
+func newUserArgs(u User) userArgs {
+	return userArgs{
+		ID: u.ID, Name: u.Name, APIKeyHash: u.APIKeyHash, MaxSandboxes: u.MaxSandboxes,
+		MaxCPUsPerSandbox: u.MaxCPUsPerSandbox, MaxMemoryMBPerSandbox: u.MaxMemoryMBPerSandbox,
+	}
+}
+
+func applyCreateUser(ctx context.Context, tx *sql.Tx, _ CommandHeader, u userArgs) error {
+	_, err := tx.ExecContext(
 		ctx, `INSERT INTO users (id, name, api_key_hash, max_sandboxes, max_cpus_per_sandbox, max_memory_mb_per_sandbox, subnet_index, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.ID, u.Name, u.APIKeyHash, u.MaxSandboxes, u.MaxCPUsPerSandbox, u.MaxMemoryMBPerSandbox, u.SubnetIndex, u.CreatedAt,
@@ -51,18 +64,24 @@ func scanUser(s scanner) (*User, error) {
 
 // GetUserByKeyHash looks up a user by the SHA-256 hash of their API key.
 func (s *Store) GetUserByKeyHash(ctx context.Context, hash string) (*User, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	row := s.db.QueryRowContext(ctx, `SELECT `+userSelectCols+` FROM users WHERE api_key_hash = ?`, hash)
 	return scanUser(row)
 }
 
 // GetUser looks up a user by ID.
 func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	row := s.db.QueryRowContext(ctx, `SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
 	return scanUser(row)
 }
 
 // ListUsers returns all users.
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT `+userSelectCols+` FROM users ORDER BY created_at`)
 	if err != nil {
 		return nil, err
@@ -81,12 +100,10 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 
 // DeleteUser removes a user. Fails if the user has active sandboxes or secrets.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.propose(ctx, cmdDeleteUser, commandV1, id, nil)
+}
 
+func applyDeleteUser(ctx context.Context, tx *sql.Tx, _ CommandHeader, id string) error {
 	count, err := countUserSandboxes(ctx, tx, id)
 	if err != nil {
 		return fmt.Errorf("store: count user sandboxes: %w", err)
@@ -112,18 +129,18 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	if n == 0 {
 		return wrap(ErrNotFound, "user %q not found", id)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // CreateUserWithSubnet allocates the subnet under the same SQLite write lock
 // as the insert, so another writer cannot observe and reuse the same maximum.
 func (s *Store) CreateUserWithSubnet(ctx context.Context, u User) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
+	var subnet int
+	err := s.propose(ctx, cmdCreateUserWithSubnet, commandV1, newUserArgs(u), &subnet)
+	return subnet, err
+}
 
+func applyCreateUserWithSubnet(ctx context.Context, tx *sql.Tx, hdr CommandHeader, u userArgs) (int, error) {
 	var maxIdx int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(subnet_index), 0) FROM users`).Scan(&maxIdx); err != nil {
 		return 0, fmt.Errorf("store: next subnet index: %w", err)
@@ -132,11 +149,8 @@ func (s *Store) CreateUserWithSubnet(ctx context.Context, u User) (int, error) {
 		return 0, fmt.Errorf("store: next subnet index: invalid maximum %d", maxIdx)
 	}
 	u.SubnetIndex = int(maxIdx) + 1
-	u.CreatedAt = now(ctx)
-	if err := insertUser(ctx, tx, u); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
+	u.CreatedAt = commandSQLiteTime(now(ctx))
+	if err := applyCreateUser(ctx, tx, hdr, u); err != nil {
 		return 0, err
 	}
 	return u.SubnetIndex, nil
@@ -144,13 +158,19 @@ func (s *Store) CreateUserWithSubnet(ctx context.Context, u User) (int, error) {
 
 // RotateUserKey updates a user's API key hash. Returns error if user not found.
 func (s *Store) RotateUserKey(ctx context.Context, id, newKeyHash string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET api_key_hash = ? WHERE id = ?`, newKeyHash, id)
+	return s.propose(ctx, cmdRotateUserKey, commandV1, rotateUserKeyArgs{ID: id, Hash: newKeyHash}, nil)
+}
+
+type rotateUserKeyArgs struct{ ID, Hash string }
+
+func applyRotateUserKey(ctx context.Context, tx *sql.Tx, _ CommandHeader, a rotateUserKeyArgs) error {
+	res, err := tx.ExecContext(ctx, `UPDATE users SET api_key_hash = ? WHERE id = ?`, a.Hash, a.ID)
 	if err != nil {
 		return classify(err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return wrap(ErrNotFound, "user %q not found", id)
+		return wrap(ErrNotFound, "user %q not found", a.ID)
 	}
 	return nil
 }
@@ -158,6 +178,8 @@ func (s *Store) RotateUserKey(ctx context.Context, id, newKeyHash string) error 
 // --- Templates ---
 
 func (s *Store) GetUserByName(ctx context.Context, name string) (*User, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	var u User
 	err := s.db.QueryRowContext(
 		ctx, `SELECT id, name, api_key_hash, max_sandboxes, max_cpus_per_sandbox,

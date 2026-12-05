@@ -28,6 +28,21 @@ func (g *SecretGrant) Live(now time.Time) bool {
 const grantCols = `id, user_id, secret_name, sandbox_id, hosts_json, placeholder, created_at, expires_at, revoked_at`
 
 func (s *Store) CreateSecretGrant(ctx context.Context, g SecretGrant) error {
+	return s.propose(ctx, cmdCreateSecretGrant, commandV1, createGrantArgs{
+		ID: g.ID, UserID: g.UserID, SecretName: g.SecretName, SandboxID: g.SandboxID,
+		Placeholder: g.Placeholder, Hosts: g.Hosts, CreatedAt: g.CreatedAt.UTC(),
+		ExpiresAt: utcGrantTime(g.ExpiresAt), RevokedAt: utcGrantTime(g.RevokedAt),
+	}, nil)
+}
+
+type createGrantArgs struct {
+	ID, UserID, SecretName, SandboxID, Placeholder string
+	Hosts                                          []string
+	CreatedAt                                      time.Time
+	ExpiresAt, RevokedAt                           *string
+}
+
+func applyCreateSecretGrant(ctx context.Context, tx *sql.Tx, _ CommandHeader, g createGrantArgs) error {
 	hosts := g.Hosts
 	if hosts == nil {
 		hosts = []string{}
@@ -39,24 +54,27 @@ func (s *Store) CreateSecretGrant(ctx context.Context, g SecretGrant) error {
 	if g.CreatedAt.IsZero() {
 		g.CreatedAt = now(ctx)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO secret_grants (id, user_id, secret_name, sandbox_id, hosts_json, placeholder, created_at, expires_at, revoked_at)
+	_, err = tx.ExecContext(ctx, `INSERT INTO secret_grants (id, user_id, secret_name, sandbox_id, hosts_json, placeholder, created_at, expires_at, revoked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		g.ID, g.UserID, g.SecretName, g.SandboxID, string(hostsJSON), g.Placeholder,
-		g.CreatedAt.UTC(), utcGrantTime(g.ExpiresAt), utcGrantTime(g.RevokedAt))
+		g.CreatedAt, g.ExpiresAt, g.RevokedAt)
 	if err != nil {
 		return fmt.Errorf("create secret grant: %w", classify(err))
 	}
 	return nil
 }
 
-func utcGrantTime(t *time.Time) any {
+func utcGrantTime(t *time.Time) *string {
 	if t == nil {
 		return nil
 	}
-	return t.UTC()
+	text := commandSQLiteTime(t.UTC())
+	return &text
 }
 
 func (s *Store) GetSecretGrant(ctx context.Context, userID, id string) (*SecretGrant, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	g, err := scanSecretGrant(s.db.QueryRowContext(ctx, `SELECT `+grantCols+` FROM secret_grants WHERE user_id = ? AND id = ?`, userID, id))
 	if err != nil {
 		return nil, fmt.Errorf("get secret grant %q: %w", id, err)
@@ -70,6 +88,8 @@ func (s *Store) GetSecretGrant(ctx context.Context, userID, id string) (*SecretG
 // and each clone have a grant of their own for it. The broker resolves
 // through this lookup, so a placeholder works only where it was granted.
 func (s *Store) GetSandboxSecretGrantByPlaceholder(ctx context.Context, sandboxID, placeholder string) (*SecretGrant, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	g, err := scanSecretGrant(s.db.QueryRowContext(ctx, `SELECT `+grantCols+` FROM secret_grants WHERE sandbox_id = ? AND placeholder = ?`, sandboxID, placeholder))
 	if err != nil {
 		return nil, fmt.Errorf("get secret grant by placeholder: %w", err)
@@ -82,6 +102,8 @@ func (s *Store) GetSandboxSecretGrantByPlaceholder(ctx context.Context, sandboxI
 // names the owner's grant when a refusal is explained and authorizes
 // nothing: use GetSandboxSecretGrantByPlaceholder for that.
 func (s *Store) FindSecretGrantByPlaceholder(ctx context.Context, userID, placeholder string) (*SecretGrant, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	g, err := scanSecretGrant(s.db.QueryRowContext(ctx, `SELECT `+grantCols+` FROM secret_grants WHERE user_id = ? AND placeholder = ? ORDER BY created_at, id LIMIT 1`, userID, placeholder))
 	if err != nil {
 		return nil, fmt.Errorf("find secret grant by placeholder: %w", err)
@@ -90,6 +112,8 @@ func (s *Store) FindSecretGrantByPlaceholder(ctx context.Context, userID, placeh
 }
 
 func (s *Store) ListSecretGrants(ctx context.Context, userID string) ([]SecretGrant, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT `+grantCols+` FROM secret_grants WHERE user_id = ? ORDER BY created_at DESC, id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list secret grants: %w", err)
@@ -99,6 +123,8 @@ func (s *Store) ListSecretGrants(ctx context.Context, userID string) ([]SecretGr
 }
 
 func (s *Store) ListSandboxSecretGrants(ctx context.Context, sandboxID string) ([]SecretGrant, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT `+grantCols+` FROM secret_grants WHERE sandbox_id = ? ORDER BY created_at DESC, id DESC`, sandboxID)
 	if err != nil {
 		return nil, fmt.Errorf("list sandbox secret grants: %w", err)
@@ -145,7 +171,17 @@ func scanSecretGrant(row scanner) (*SecretGrant, error) {
 }
 
 func (s *Store) RevokeSecretGrant(ctx context.Context, userID, id string, at time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE secret_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND id = ?`, at.UTC(), userID, id)
+	return s.propose(ctx, cmdRevokeSecretGrant, commandV1, revokeGrantArgs{UserID: userID, ID: id, At: at.UTC()}, nil)
+}
+
+type revokeGrantArgs struct {
+	UserID, ID string
+	At         time.Time
+}
+
+func applyRevokeSecretGrant(ctx context.Context, tx *sql.Tx, _ CommandHeader, a revokeGrantArgs) error {
+	id := a.ID
+	res, err := tx.ExecContext(ctx, `UPDATE secret_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND id = ?`, a.At, a.UserID, id)
 	if err != nil {
 		return fmt.Errorf("revoke secret grant %q: %w", id, err)
 	}
@@ -160,7 +196,11 @@ func (s *Store) RevokeSecretGrant(ctx context.Context, userID, id string, at tim
 }
 
 func (s *Store) DeleteSandboxSecretGrants(ctx context.Context, sandboxID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM secret_grants WHERE sandbox_id = ?`, sandboxID)
+	return s.propose(ctx, cmdDeleteSandboxSecretGrants, commandV1, sandboxID, nil)
+}
+
+func applyDeleteSandboxSecretGrants(ctx context.Context, tx *sql.Tx, _ CommandHeader, sandboxID string) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM secret_grants WHERE sandbox_id = ?`, sandboxID)
 	if err != nil {
 		return fmt.Errorf("delete sandbox secret grants: %w", err)
 	}
@@ -171,15 +211,14 @@ func (s *Store) DeleteSandboxSecretGrants(ctx context.Context, sandboxID string)
 // sandboxes hold and the ones snapshots keep for their resumes. A secret
 // created later under the same name must not inherit either.
 func (s *Store) DeleteSecretGrantsForSecret(ctx context.Context, userID, secretName string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("delete secret grants: %w", err)
-	}
-	defer tx.Rollback()
+	return s.propose(ctx, cmdDeleteSecretGrantsForSecret, commandV1, ownedNameArgs{UserID: userID, Name: secretName}, nil)
+}
+
+func applyDeleteSecretGrantsForSecret(ctx context.Context, tx *sql.Tx, _ CommandHeader, a ownedNameArgs) error {
 	for _, table := range []string{"secret_grants", "snapshot_grants"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ? AND secret_name = ?`, userID, secretName); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ? AND secret_name = ?`, a.UserID, a.Name); err != nil {
 			return fmt.Errorf("delete secret grants: %w", err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }

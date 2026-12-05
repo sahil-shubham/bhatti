@@ -16,19 +16,30 @@ type SecretRecord struct {
 // User is an authenticated API user.
 
 func (s *Store) SetSecret(ctx context.Context, userID, name string, encrypted []byte) error {
+	return s.propose(ctx, cmdSetSecret, commandV1, setSecretArgs{UserID: userID, Name: name, Encrypted: encrypted}, nil)
+}
+
+type setSecretArgs struct {
+	UserID, Name string
+	Encrypted    []byte
+}
+
+func applySetSecret(ctx context.Context, tx *sql.Tx, _ CommandHeader, a setSecretArgs) error {
 	at := now(ctx)
-	_, err := s.db.ExecContext(
+	_, err := tx.ExecContext(
 		ctx, `INSERT INTO secrets (user_id, name, value_encrypted, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(user_id, name) DO UPDATE SET
 		     value_encrypted = excluded.value_encrypted,
 		     updated_at = excluded.updated_at`,
-		userID, name, encrypted, at, at)
+		a.UserID, a.Name, a.Encrypted, at, at)
 	return err
 }
 
 // GetSecretValue returns the encrypted bytes for a user's secret.
 func (s *Store) GetSecretValue(ctx context.Context, userID, name string) ([]byte, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	var encrypted []byte
 	err := s.db.QueryRowContext(ctx, `SELECT value_encrypted FROM secrets WHERE name = ? AND user_id = ?`, name, userID).Scan(&encrypted)
 	if err != nil {
@@ -39,6 +50,8 @@ func (s *Store) GetSecretValue(ctx context.Context, userID, name string) ([]byte
 
 // ListUserSecrets returns metadata for a user's secrets (no values).
 func (s *Store) ListUserSecrets(ctx context.Context, userID string) ([]SecretRecord, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT name, created_at, COALESCE(updated_at, created_at) FROM secrets WHERE user_id = ? ORDER BY name`, userID)
 	if err != nil {
 		return nil, err
@@ -49,6 +62,8 @@ func (s *Store) ListUserSecrets(ctx context.Context, userID string) ([]SecretRec
 
 // ListAllSecrets returns metadata for all secrets (no values). For admin/internal use.
 func (s *Store) ListAllSecrets(ctx context.Context) ([]SecretRecord, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT name, created_at, COALESCE(updated_at, created_at) FROM secrets ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -74,6 +89,8 @@ func scanSecretRecords(rows *sql.Rows) ([]SecretRecord, error) {
 
 // GetSecret returns metadata for a user's secret (no value).
 func (s *Store) GetSecret(ctx context.Context, userID, name string) (*SecretRecord, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	var sr SecretRecord
 	var createdStr, updatedStr string
 	err := s.db.QueryRowContext(ctx, `SELECT name, created_at, COALESCE(updated_at, created_at) FROM secrets WHERE name = ? AND user_id = ?`, name, userID).
@@ -91,13 +108,17 @@ func (s *Store) GetSecret(ctx context.Context, userID, name string) (*SecretReco
 // CreateVolume creates a named volume record. Idempotent — ignores duplicates.
 
 func (s *Store) DeleteSecret(ctx context.Context, userID, name string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM secrets WHERE name = ? AND user_id = ?`, name, userID)
+	return s.propose(ctx, cmdDeleteSecret, commandV1, ownedNameArgs{UserID: userID, Name: name}, nil)
+}
+
+func applyDeleteSecret(ctx context.Context, tx *sql.Tx, _ CommandHeader, a ownedNameArgs) error {
+	res, err := tx.ExecContext(ctx, `DELETE FROM secrets WHERE name = ? AND user_id = ?`, a.Name, a.UserID)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return wrap(ErrNotFound, "secret %q not found", name)
+		return wrap(ErrNotFound, "secret %q not found", a.Name)
 	}
 	return nil
 }

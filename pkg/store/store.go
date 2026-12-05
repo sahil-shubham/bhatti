@@ -6,15 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
 
 // Store wraps SQLite operations.
 type Store struct {
-	db *sql.DB
+	// Hold the read side through the last row or transaction, not just
+	// while loading db: restore has to close the old pool before renaming.
+	dbMu       sync.RWMutex
+	db         *sql.DB
+	closed     bool
+	path       string
+	replicator Replicator
+	proposer   string
 }
 
 // New opens (or creates) the SQLite database and brings its schema up to date
@@ -24,22 +34,73 @@ func New(ctx context.Context, dbPath string) (*Store, error) {
 	return open(ctx, dbPath, migrations)
 }
 
+// OpenReplica opens a clustered store without running schema migrations.
+// A joining replica can receive a snapshot or apply migrations through Raft.
+func OpenReplica(ctx context.Context, dbPath string) (*Store, error) {
+	return openStore(ctx, dbPath, migrations, false)
+}
+
 // open is New with the ladder to climb passed in, so a test can climb another.
 func open(ctx context.Context, dbPath string, ladder []migration) (*Store, error) {
-	db, err := openSQLite(ctx, dbPath, ladder)
+	return openStore(ctx, dbPath, ladder, true)
+}
+
+func openStore(ctx context.Context, dbPath string, ladder []migration, migrateSchema bool) (*Store, error) {
+	path, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: resolve db path: %w", err)
+	}
+	var db *sql.DB
+	if migrateSchema {
+		db, err = openSQLite(ctx, path, ladder)
+	} else {
+		db, err = openWAL(ctx, path)
+		if err == nil {
+			if _, err = schemaVersion(ctx, db, len(ladder)); err != nil {
+				db.Close()
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	if err := initRaftState(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db, path: path}, nil
 }
 
 func openSQLite(ctx context.Context, dbPath string, ladder []migration) (*sql.DB, error) {
+	if !filepath.IsAbs(dbPath) {
+		var err error
+		dbPath, err = filepath.Abs(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("store: resolve db path: %w", err)
+		}
+	}
+	db, err := openWAL(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := migrate(ctx, db, ladder); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func sqliteURI(path, query string) string {
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: query}).String()
+}
+
+func openWAL(ctx context.Context, dbPath string) (*sql.DB, error) {
 	if err := restrictDBFiles(dbPath); err != nil {
 		return nil, err
 	}
-	// _txlock=immediate takes the write lock at BEGIN, which applyNext relies
-	// on to keep two openers from running one migration twice.
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	// Taking the writer lock at BEGIN keeps read-modify-write commands
+	// from reading state a second writer can change before their first write.
+	db, err := sql.Open("sqlite", sqliteURI(dbPath, "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate"))
 	if err != nil {
 		return nil, fmt.Errorf("store: open db: %w", err)
 	}
@@ -58,9 +119,6 @@ func openSQLite(ctx context.Context, dbPath string, ladder []migration) (*sql.DB
 	}
 	if !strings.EqualFold(journalMode, "wal") {
 		return nil, fmt.Errorf("store: journal mode %q, want wal", journalMode)
-	}
-	if err := migrate(ctx, db, ladder); err != nil {
-		return nil, err
 	}
 	ok = true
 	return db, nil
@@ -85,16 +143,9 @@ func restrictDBFiles(dbPath string) error {
 }
 
 // Close closes the database.
-func (s *Store) Close() error { return s.db.Close() }
-
-// --- Users ---
-
-// CreateUser creates a new API user.
-
-// SetSecret creates or updates an encrypted secret for a user.
-
-// CreateImage inserts a new image record.
-
-// CreateSnapshot inserts a new snapshot record.
-// CreateTask inserts a new task record.
-// CreateVolumeBackup records a new backup.
+func (s *Store) Close() error {
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	s.closed = true
+	return s.db.Close()
+}

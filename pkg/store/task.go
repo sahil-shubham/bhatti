@@ -21,7 +21,18 @@ type TaskRecord struct {
 // Sandbox is a running or stopped sandbox instance.
 
 func (s *Store) CreateTask(ctx context.Context, t TaskRecord) error {
-	_, err := s.db.ExecContext(
+	return s.propose(ctx, cmdCreateTask, commandV1, createTaskArgs{
+		ID: t.ID, UserID: t.UserID, Type: t.Type, Status: t.Status, Progress: t.Progress,
+		ResultJSON: t.ResultJSON, Error: t.Error, CreatedAt: commandSQLiteTime(t.CreatedAt),
+	}, nil)
+}
+
+type createTaskArgs struct {
+	ID, UserID, Type, Status, Progress, ResultJSON, Error, CreatedAt string
+}
+
+func applyCreateTask(ctx context.Context, tx *sql.Tx, _ CommandHeader, t createTaskArgs) error {
+	_, err := tx.ExecContext(
 		ctx, `INSERT INTO tasks (id, user_id, type, status, progress, result_json, error, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.UserID, t.Type, t.Status, t.Progress, t.ResultJSON, t.Error, t.CreatedAt,
@@ -31,6 +42,8 @@ func (s *Store) CreateTask(ctx context.Context, t TaskRecord) error {
 
 // GetTask retrieves a task by ID.
 func (s *Store) GetTask(ctx context.Context, id string) (*TaskRecord, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
 	var t TaskRecord
 	var completedAt sql.NullTime
 	err := s.db.QueryRowContext(
@@ -50,39 +63,57 @@ func (s *Store) GetTask(ctx context.Context, id string) (*TaskRecord, error) {
 
 // UpdateTaskProgress updates the progress string on a running task.
 func (s *Store) UpdateTaskProgress(ctx context.Context, id, progress string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET progress = ? WHERE id = ?`, progress, id)
+	return s.propose(ctx, cmdUpdateTaskProgress, commandV1, taskProgressArgs{ID: id, Progress: progress}, nil)
+}
+
+type taskProgressArgs struct{ ID, Progress string }
+
+func applyUpdateTaskProgress(ctx context.Context, tx *sql.Tx, _ CommandHeader, a taskProgressArgs) error {
+	_, err := tx.ExecContext(ctx, `UPDATE tasks SET progress = ? WHERE id = ?`, a.Progress, a.ID)
 	return err
 }
 
 // CompleteTask marks a task as completed with a result.
 func (s *Store) CompleteTask(ctx context.Context, id, resultJSON string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'completed', result_json = ?, completed_at = ? WHERE id = ?`,
-		resultJSON, now(ctx), id)
+	return s.propose(ctx, cmdCompleteTask, commandV1, completeTaskArgs{ID: id, ResultJSON: resultJSON}, nil)
+}
+
+type completeTaskArgs struct{ ID, ResultJSON string }
+
+func applyCompleteTask(ctx context.Context, tx *sql.Tx, _ CommandHeader, a completeTaskArgs) error {
+	_, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'completed', result_json = ?, completed_at = ? WHERE id = ?`,
+		a.ResultJSON, now(ctx), a.ID)
 	return err
 }
 
 // FailTask marks a task as failed with an error.
 func (s *Store) FailTask(ctx context.Context, id, errMsg string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'failed', error = ?, completed_at = ? WHERE id = ?`,
-		errMsg, now(ctx), id)
+	return s.propose(ctx, cmdFailTask, commandV1, failTaskArgs{ID: id, Message: errMsg}, nil)
+}
+
+type failTaskArgs struct{ ID, Message string }
+
+func applyFailTask(ctx context.Context, tx *sql.Tx, _ CommandHeader, a failTaskArgs) error {
+	_, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'failed', error = ?, completed_at = ? WHERE id = ?`,
+		a.Message, now(ctx), a.ID)
 	return err
 }
 
 // CleanupOldTasks removes completed/failed tasks older than the given duration.
 func (s *Store) CleanupOldTasks(ctx context.Context, maxAge time.Duration) (int64, error) {
-	cutoff := now(ctx).Add(-maxAge)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
+	var n int64
+	err := s.propose(ctx, cmdCleanupOldTasks, commandV1, maxAge, &n)
+	return n, err
+}
 
+func applyCleanupOldTasks(ctx context.Context, tx *sql.Tx, _ CommandHeader, maxAge time.Duration) (int64, error) {
+	cutoff := now(ctx).Add(-maxAge)
 	ids, err := expiredTaskIDs(ctx, tx, cutoff)
 	if err != nil {
 		return 0, err
 	}
 	if len(ids) == 0 {
-		return 0, tx.Commit()
+		return 0, nil
 	}
 	stmt, err := tx.PrepareContext(ctx, `DELETE FROM tasks WHERE id = ?`)
 	if err != nil {
@@ -93,9 +124,6 @@ func (s *Store) CleanupOldTasks(ctx context.Context, maxAge time.Duration) (int6
 		if _, err := stmt.ExecContext(ctx, id); err != nil {
 			return 0, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
 	}
 	return int64(len(ids)), nil
 }

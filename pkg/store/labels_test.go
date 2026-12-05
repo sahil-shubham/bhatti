@@ -155,9 +155,9 @@ func TestSandboxLabels_UpdateMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"pool": "workers",   // preserved
-		"env":  "staging",   // overwritten
-		"team": "platform",  // added
+		"pool": "workers",  // preserved
+		"env":  "staging",  // overwritten
+		"team": "platform", // added
 		// tier — removed
 	}
 	if len(got.Labels) != len(want) {

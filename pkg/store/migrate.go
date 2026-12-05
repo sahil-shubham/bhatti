@@ -42,6 +42,49 @@ var migrations = []migration{
 // last step this one has.
 var errSchemaNewer = errors.New("database schema is newer than this build")
 
+// SchemaVersion is the latest application schema this build supports.
+func (s *Store) SchemaVersion() int { return len(migrations) }
+
+// SchemaVersions reports the replica's current version and the build's limit.
+func (s *Store) SchemaVersions(ctx context.Context) (db, build int, err error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	build = s.SchemaVersion()
+	db, err = schemaVersion(ctx, s.db, build)
+	return db, build, err
+}
+
+// ApplyMigration proposes the remaining steps through to in one log entry.
+func (s *Store) ApplyMigration(ctx context.Context, to int) error {
+	if err := checkMigrationTarget(to); err != nil {
+		return err
+	}
+	return s.propose(ctx, cmdMigrate, commandV1, to, nil)
+}
+
+func checkMigrationTarget(to int) error {
+	if to < 0 || to > len(migrations) {
+		return fmt.Errorf("store: unsupported schema migration target %d (supported versions 0–%d)", to, len(migrations))
+	}
+	return nil
+}
+
+func applyMigration(ctx context.Context, tx *sql.Tx, _ CommandHeader, to int) error {
+	if err := checkMigrationTarget(to); err != nil {
+		return err
+	}
+	current, err := schemaVersion(ctx, tx, len(migrations))
+	if err != nil {
+		return err
+	}
+	for version := current; version < to; version++ {
+		if err := runMigrationStep(ctx, tx, migrations[version], version+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // rowQuerier is what *sql.DB and *sql.Tx share that reading the version needs.
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -105,18 +148,25 @@ func applyNext(ctx context.Context, db *sql.DB, ladder []migration) (int, error)
 		return version, nil
 	}
 	step := ladder[version]
-	label := fmt.Sprintf("store: migration %d (%s)", version+1, step.name)
-	if err := step.run(ctx, tx); err != nil {
-		return 0, fmt.Errorf("%s: %w", label, err)
-	}
-	// A PRAGMA takes no bound parameters; version is an int computed here.
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, version+1)); err != nil {
-		return 0, fmt.Errorf("%s: record version: %w", label, err)
+	if err := runMigrationStep(ctx, tx, step, version+1); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("%s: commit: %w", label, err)
+		return 0, fmt.Errorf("store: migration %d (%s): commit: %w", version+1, step.name, err)
 	}
 	return version + 1, nil
+}
+
+func runMigrationStep(ctx context.Context, tx *sql.Tx, step migration, to int) error {
+	label := fmt.Sprintf("store: migration %d (%s)", to, step.name)
+	if err := step.run(ctx, tx); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	// A PRAGMA takes no bound parameters; version is an int computed here.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, to)); err != nil {
+		return fmt.Errorf("%s: record version: %w", label, err)
+	}
+	return nil
 }
 
 // execAll runs stmts in order and names the one that fails.
