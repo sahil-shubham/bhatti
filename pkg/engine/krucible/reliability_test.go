@@ -81,7 +81,7 @@ func TestKrucibleLaunchReportsEarlyHelperExit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := e.launch(ctx, vm, filepath.Join(dir, "checkpoint"))
+	err := e.launch(ctx, vm, filepath.Join(dir, "checkpoint"), false)
 	if err == nil || !strings.Contains(err.Error(), "exit status 42") || !strings.Contains(err.Error(), "vmm: build: unsupported checkpoint version") {
 		t.Fatalf("early refusal should return process exit and log tail: %v", err)
 	}

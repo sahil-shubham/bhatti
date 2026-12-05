@@ -265,7 +265,7 @@ func TestLaunchRecordsHelperBeforeReady(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errc := make(chan error, 1)
-	go func() { errc <- e.launch(ctx, vm, "") }()
+	go func() { errc <- e.launch(ctx, vm, "", false) }()
 
 	var rec vmRecord
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {

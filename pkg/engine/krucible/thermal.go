@@ -78,6 +78,12 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 	}
 	vm.launchMu.Lock()
 	defer vm.launchMu.Unlock()
+	return vm.resumeLocked(ctx)
+}
+
+// resumeLocked lets checkpointing wake a warm VM without releasing launchMu
+// between inspecting the source's state and capturing it.
+func (vm *VM) resumeLocked(ctx context.Context) error {
 	vm.mu.Lock()
 	if vm.Thermal == "hot" {
 		vm.mu.Unlock()
@@ -95,7 +101,7 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 	if unasked { // adopted paused: its guest couldn't answer until now
 		info, err := queryAgentInfo(ctx, ag)
 		if err != nil {
-			slog.Warn("krucible.agent.info", "id", id, "error", err)
+			slog.Warn("krucible.agent.info", "id", vm.ID, "error", err)
 		}
 		vm.mu.Lock()
 		vm.AgentInfo, vm.AgentInfoErr = info, err

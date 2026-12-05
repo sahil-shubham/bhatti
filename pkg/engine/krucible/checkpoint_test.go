@@ -83,3 +83,62 @@ func TestKrucibleCheckpointResume(t *testing.T) {
 		t.Fatalf("exec on resumed sandbox: err=%v out=%q", err, r.Stdout)
 	}
 }
+
+func TestKrucibleCheckpointPreservesStoppedSource(t *testing.T) {
+	eng := newBlockRootEngine(t).(*Engine)
+	for _, snapType := range []string{"memory", "filesystem"} {
+		t.Run(snapType, func(t *testing.T) {
+			if snapType == "memory" && !eng.caps.Checkpoint {
+				t.Skip("bhatti-vmm build has no checkpoint support")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			src, err := eng.Create(ctx, engine.SandboxSpec{Name: "stopped-src", CPUs: 1, MemoryMB: 512})
+			if err != nil {
+				t.Fatalf("create source: %v", err)
+			}
+			t.Cleanup(func() { _ = eng.Destroy(context.Background(), src.ID) })
+			const marker = "/workspace/checkpoint-data"
+			if r, err := eng.Exec(ctx, src.ID, []string{"writeuid", marker}); err != nil || r.ExitCode != 0 {
+				t.Fatalf("write to source: %+v, %v", r, err)
+			}
+			if err := eng.Stop(ctx, src.ID); err != nil {
+				t.Fatalf("stop source: %v", err)
+			}
+
+			snapDir := t.TempDir()
+			var manifest any
+			if snapType == "memory" {
+				manifest, err = eng.Checkpoint(ctx, src.ID, "u", 0, "snap", snapDir)
+			} else {
+				manifest, err = eng.CheckpointTyped(ctx, src.ID, "u", 0, "snap", snapDir, snapType)
+			}
+			if err != nil {
+				t.Fatalf("checkpoint stopped source: %v", err)
+			}
+			if info, err := eng.Status(ctx, src.ID); err != nil || info.Status != "stopped" {
+				t.Fatalf("source after checkpoint is %q, want stopped (err: %v)", info.Status, err)
+			}
+			if got := eng.ThermalState(src.ID); got != "cold" {
+				t.Fatalf("source after checkpoint is %q, want cold", got)
+			}
+			if n := countHelpers(t, src.ID); n != 0 {
+				t.Fatalf("checkpoint left %d helpers running for the stopped source", n)
+			}
+
+			manifestJSON, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatalf("marshal manifest: %v", err)
+			}
+			dst, err := eng.ResumeFromManifestJSON(ctx, filepath.Join(snapDir, "snap"), manifestJSON, "stopped-restore", "")
+			if err != nil {
+				t.Fatalf("resume snapshot: %v", err)
+			}
+			t.Cleanup(func() { _ = eng.Destroy(context.Background(), dst.ID) })
+			if r, err := eng.Exec(ctx, dst.ID, []string{"cat", marker}); err != nil || r.ExitCode != 0 || r.Stdout != "1000" {
+				t.Fatalf("marker missing from resumed snapshot: %+v, %v", r, err)
+			}
+		})
+	}
+}

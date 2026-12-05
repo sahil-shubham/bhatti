@@ -64,11 +64,9 @@ type snapVolume struct {
 	ReadOnly bool        `json:"read_only"`
 }
 
-// Checkpoint captures a named, sandbox-independent snapshot (the server's
-// `checkpointer` capability): a copy of the running sandbox's disk + config
-// drive, plus — for a "memory" snapshot — its RAM + device + vCPU state, into
-// snapDir/snapName/, WITHOUT stopping the sandbox. Restore via
-// ResumeFromManifestJSON. Defaults to "memory".
+// Checkpoint captures a named, sandbox-independent snapshot without changing
+// whether the source is running. Defaults to a memory snapshot; restore via
+// ResumeFromManifestJSON.
 func (e *Engine) Checkpoint(ctx context.Context, sandboxID, userID string, subnetIndex int, snapName, snapDir string) (any, error) {
 	return e.checkpoint(ctx, sandboxID, snapName, snapDir, "memory")
 }
@@ -102,9 +100,6 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 	if snapType == "memory" && !e.caps.Checkpoint {
 		return nil, errNoCheckpoint
 	}
-	if snapType == "filesystem" && !e.caps.Pause {
-		return nil, errNoPause
-	}
 	finalDir, err := filepath.Abs(filepath.Join(snapDir, snapName))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: absolute snapshot dir: %w", err)
@@ -112,18 +107,21 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 	if _, err := os.Stat(finalDir); err == nil {
 		return nil, fmt.Errorf("snapshot %q %w", snapName, engine.ErrSnapshotExists)
 	}
-	if err := e.EnsureHot(ctx, sandboxID); err != nil {
-		return nil, fmt.Errorf("checkpoint: ensure hot: %w", err)
-	}
 	vm, err := e.getVM(sandboxID)
 	if err != nil {
 		return nil, err
 	}
+	vm.launchMu.Lock()
+	defer vm.launchMu.Unlock()
 	vm.mu.Lock()
 	spec := vm.baseSpec
 	token := vm.Token
 	netPolicy := vm.netPolicy
+	stopped := vm.Status == "stopped"
 	vm.mu.Unlock()
+	if snapType == "filesystem" && !stopped && !e.caps.Pause {
+		return nil, errNoPause
+	}
 	if spec.RootDiskFormat != "qcow2" || spec.RootDisk == "" {
 		return nil, fmt.Errorf("snapshot requires a qcow2 block-root sandbox")
 	}
@@ -136,8 +134,6 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 		return nil, fmt.Errorf("cannot memory-snapshot/fork a sandbox with a virtio-fs --mount (the device cannot be restored); use a filesystem snapshot (--type filesystem)")
 	}
 
-	vm.launchMu.Lock()
-	defer vm.launchMu.Unlock()
 	baseline, err := e.captureDiskBacking(vm, &spec)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: source disk backing: %w", err)
@@ -162,54 +158,40 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 		ownDir = true
 	}
 
-	// Flush the guest page cache to the device.
-	syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
-	_, _ = e.Exec(syncCtx, sandboxID, []string{"sync"})
-	syncCancel()
-
-	limit := 60 * time.Second
-	if snapType == "memory" {
-		limit = 120 * time.Second // SAVE may stream a large guest's RAM.
+	// An offline disk copy doesn't need a guest. A memory checkpoint needs
+	// a helper, but a temporary launch must not make a user-stopped VM live.
+	temporary := stopped && snapType == "memory"
+	if temporary {
+		if err := e.launch(ctx, vm, "", true); err != nil {
+			e.delSandboxPolicy(vm)
+			return nil, fmt.Errorf("checkpoint: boot stopped source: %w", err)
+		}
+	} else if !stopped {
+		if err := vm.resumeLocked(ctx); err != nil {
+			return nil, fmt.Errorf("checkpoint: wake source: %w", err)
+		}
 	}
-	cctx, ccancel := context.WithTimeout(ctx, limit)
-	defer ccancel()
-	// What the source is held for: from the command that parks it to its
-	// resume. Logged when it ends, so a snapshot or fork that stalls a busy
-	// sandbox shows what the stall was made of.
-	pausedAt := time.Now()
+	var pausedAt time.Time
 	var saveDur, flushDur, copyDur time.Duration
 	var stage string
-	if snapType == "filesystem" {
-		if _, err := controlCmd(cctx, vm.CtlSockUDS, "PAUSE"); err != nil {
-			return nil, fmt.Errorf("checkpoint: pause: %w", err)
-		}
-	} else {
-		// SAVE creates a directory, freezes RAM/devices into it and leaves the
-		// VM paused. No separate PAUSE: SAVE itself owns the quiesce and
-		// failure cleanup. The helper may only create files in its save dir,
-		// so it saves there and the result is moved to finalDir below, with
-		// the resume already deferred.
-		s, serr := saveStage(vm)
-		if serr != nil {
-			return nil, fmt.Errorf("checkpoint: %w", serr)
-		}
-		if _, err := controlCmd(cctx, vm.CtlSockUDS, "SAVE "+s); err != nil {
-			_ = os.RemoveAll(s)
-			return nil, fmt.Errorf("checkpoint: save: %w", err)
-		}
-		stage = s
-		ownDir = true
-		saveDur = time.Since(pausedAt)
-	}
-	// The source runs again as soon as its disks are copied, not when the
-	// snapshot is on stable storage: resume is explicit below, and deferred
-	// for every way out before it.
-	resumed := false
-	resume := func() error {
-		if resumed {
+	paused, finished := false, false
+	// Once the disks are copied, release the source without waiting for the
+	// snapshot to reach stable storage. On error it still needs releasing.
+	finishSource := func() error {
+		if finished {
 			return nil
 		}
-		resumed = true
+		finished = true
+		if temporary {
+			if err := vm.syncBeforePowerOff(context.WithoutCancel(ctx), paused); err != nil {
+				slog.Warn("krucible.checkpoint.source_sync_failed", "id", sandboxID, "error", err)
+			}
+			e.powerOffLocked(vm)
+			return nil
+		}
+		if !paused {
+			return nil
+		}
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer rcancel()
 		if _, resumeErr := controlCmd(rctx, vm.CtlSockUDS, "RESUME"); resumeErr != nil {
@@ -222,16 +204,54 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 		return nil
 	}
 	defer func() {
-		if rerr := resume(); rerr != nil {
-			err = errors.Join(err, rerr)
+		if finishErr := finishSource(); finishErr != nil {
+			err = errors.Join(err, finishErr)
 			manifest = nil
 		}
 	}()
-	if err := baseline.validate(spec); err != nil {
-		if stage != "" {
-			_ = os.RemoveAll(stage)
+
+	if !stopped || temporary {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
+		_, _ = vm.Agent.Exec(syncCtx, []string{"sync"}, nil, "")
+		syncCancel()
+		pausedAt = time.Now()
+	}
+	limit := 60 * time.Second
+	if snapType == "memory" {
+		limit = 120 * time.Second // SAVE may stream a large guest's RAM.
+	}
+	cctx, ccancel := context.WithTimeout(ctx, limit)
+	defer ccancel()
+	switch {
+	case snapType == "memory":
+		// SAVE freezes the VM and leaves it paused. The helper can only write
+		// in its save directory, so move the result to finalDir after SAVE.
+		s, serr := saveStage(vm)
+		if serr != nil {
+			return nil, fmt.Errorf("checkpoint: %w", serr)
 		}
-		return nil, fmt.Errorf("checkpoint: paused source disk backing: %w", err)
+		if _, err := controlCmd(cctx, vm.CtlSockUDS, "SAVE "+s); err != nil {
+			_ = os.RemoveAll(s)
+			// A timed-out SAVE may have parked the temporary guest before
+			// losing its reply. RESUME is idempotent; try it before the final sync.
+			paused = temporary
+			return nil, fmt.Errorf("checkpoint: save: %w", err)
+		}
+		stage, ownDir, paused = s, true, true
+		saveDur = time.Since(pausedAt)
+	case !stopped:
+		if _, err := controlCmd(cctx, vm.CtlSockUDS, "PAUSE"); err != nil {
+			return nil, fmt.Errorf("checkpoint: pause: %w", err)
+		}
+		paused = true
+	}
+	if paused {
+		if err := baseline.validate(spec); err != nil {
+			if stage != "" {
+				_ = os.RemoveAll(stage)
+			}
+			return nil, fmt.Errorf("checkpoint: paused source disk backing: %w", err)
+		}
 	}
 	if stage != "" {
 		if err := e.takeSave(stage, finalDir); err != nil {
@@ -244,8 +264,8 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 	// (a copy that shares blocks, as on a reflinking file system, shares
 	// what is on disk), and only that: a host-wide sync would wait for every
 	// other writer on the host and for the memory image just saved, none of
-	// which a copy needs. The snapshot as a whole is made durable below, with
-	// the source running again.
+	// which a copy needs. The snapshot as a whole is made durable below,
+	// after the source is released.
 	t := time.Now()
 	toCopy := []string{spec.RootDisk}
 	if snapType == "memory" {
@@ -302,8 +322,8 @@ func (e *Engine) checkpointLocked(ctx context.Context, sandboxID, snapName, snap
 		}
 		snapNet = netPolicy
 	}
-	if rerr := resume(); rerr != nil {
-		return nil, rerr
+	if err := finishSource(); err != nil {
+		return nil, err
 	}
 	m := krucibleSnapManifest{
 		Arch: hostSnapshotArch(), Type: snapType,

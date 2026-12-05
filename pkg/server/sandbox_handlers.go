@@ -728,14 +728,12 @@ func (s *Server) handleSandboxDelete(w http.ResponseWriter, r *http.Request) {
 		errResp(w, 404, "not found")
 		return
 	}
-	// Kill VM first, then release volume DB locks. Destroy() calls
-	// Kill+Wait which guarantees the FC process is dead even if other
-	// cleanup fails — safe to release volumes after.
+	// Hold the attachment leases through the engine's final guest sync and
+	// teardown so another sandbox cannot mount the volume while it is written.
 	s.closeTunnels(sb.EngineID) // close live WebSocket streams before the guest exits
 	defer s.finishTunnelDestroy(sb.EngineID)
 	if err := s.engine.Destroy(r.Context(), sb.EngineID); err != nil {
-		slog.Warn("engine destroy failed, releasing volumes anyway",
-			"sandbox", sb.ID, "error", err)
+		slog.Warn("sandbox.destroy.engine_cleanup_failed", "sandbox", sb.ID, "error", err)
 	}
 	s.store.DetachVolumes(detached(r.Context()), sb.ID)
 	s.store.DetachAllPersistentVolumesForSandbox(detached(r.Context()), sb.ID) // v0.3 persistent volumes

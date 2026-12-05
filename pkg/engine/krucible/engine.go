@@ -1072,7 +1072,7 @@ func (e *Engine) create(ctx context.Context, spec engine.SandboxSpec, opts creat
 	if err = writeDaemonMetadata(stateFilePath(sandboxDir), initialRecord); err != nil {
 		return info, fmt.Errorf("persist initial sandbox state: %w", err)
 	}
-	if err = e.launch(ctx, vm, opts.snapshotDir); err != nil {
+	if err = e.launch(ctx, vm, opts.snapshotDir, false); err != nil {
 		return info, err
 	}
 	reseedUnsupported := vm.reseedUnsupported
@@ -1121,8 +1121,9 @@ func (e *Engine) create(ctx context.Context, spec engine.SandboxSpec, opts creat
 
 // launch spawns the bhatti-vmm helper for vm and waits for the agent. When
 // snapshotDir is non-empty the helper restores from that checkpoint directory
-// instead of booting. Sets vm.cmd/cancel/Agent/Status on success.
-func (e *Engine) launch(ctx context.Context, vm *VM, snapshotDir string) (err error) {
+// instead of booting. A temporary checkpoint boot leaves the source marked
+// stopped, so requests can't use it and recovery won't adopt its helper.
+func (e *Engine) launch(ctx context.Context, vm *VM, snapshotDir string, temporary bool) (err error) {
 	if vm.netdKey != "" && vm.baseSpec.NetToken == "" {
 		// A stopped pre-upgrade VM has no authenticated NIC yet. The old
 		// helper cannot reconnect; a fresh boot gets a fresh identity.
@@ -1318,8 +1319,9 @@ func (e *Engine) launch(ctx context.Context, vm *VM, snapshotDir string) (err er
 	vm.AgentInfo = agentInfo
 	vm.AgentInfoErr = infoErr
 	vm.reseedUnsupported = reseedUnsupported
-	vm.Status = "running"
-	vm.Thermal = "hot"
+	if !temporary {
+		vm.Status, vm.Thermal = "running", "hot"
+	}
 	vm.mu.Unlock()
 	vm.persist()
 	e.watchVM(vm, cmd, waitDone, reaped)
@@ -1371,18 +1373,27 @@ func (e *Engine) Destroy(ctx context.Context, id string) error {
 	}
 	vm.launchMu.Lock()
 	defer vm.launchMu.Unlock()
-	// kill() handles both an owned helper (vm.cmd) and one adopted across a daemon
-	// restart (only vm.HelperPID set) — the inlined cmd-only kill here used to leak
-	// the latter, leaving a live VM with its backing files deleted.
+	vm.mu.Lock()
+	dir, sockDir := vm.SandboxDir, vm.SockDir
+	live, warm := vm.Status == "running", vm.Thermal == "warm"
+	layered := len(vm.baseSpec.Backing) > 0
+	flushVolume := false
+	for _, v := range vm.baseSpec.Volumes {
+		layered = layered || len(v.Backing) > 0
+		// Restored volume copies live in dir and are discarded with the root.
+		flushVolume = flushVolume || (live && !v.ReadOnly && filepath.Dir(v.Path) != dir)
+	}
+	vm.mu.Unlock()
+	if flushVolume {
+		// Canceling the HTTP request must not bypass the last chance to flush
+		// data before the server hands the volume to another sandbox.
+		if err := vm.syncBeforePowerOff(context.WithoutCancel(ctx), warm); err != nil {
+			slog.Warn("krucible.destroy.volume_sync_failed", "id", id, "error", err)
+		}
+	}
 	vm.kill(e.cfg.VMMBinary)
 	e.releaseVMM(vm)
 	vm.mu.Lock()
-	dir := vm.SandboxDir
-	sockDir := vm.SockDir
-	layered := len(vm.baseSpec.Backing) > 0
-	for _, v := range vm.baseSpec.Volumes {
-		layered = layered || len(v.Backing) > 0
-	}
 	vm.Status = "stopped"
 	vm.mu.Unlock()
 
@@ -1437,6 +1448,32 @@ func (e *Engine) powerOffLocked(vm *VM) {
 	vm.persist()
 }
 
+// syncBeforePowerOff is called with launchMu held. Thaw without publishing a
+// hot state: a warm VM might have taken writes after its pre-pause sync.
+func (vm *VM) syncBeforePowerOff(ctx context.Context, paused bool) error {
+	if paused {
+		resumeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := controlCmd(resumeCtx, vm.CtlSockUDS, "RESUME")
+		cancel()
+		if err != nil {
+			return fmt.Errorf("resume for guest sync: %w", err)
+		}
+		vm.mu.Lock()
+		ag, unasked := vm.Agent, errors.Is(vm.AgentInfoErr, errAgentInfoPaused)
+		vm.mu.Unlock()
+		if unasked {
+			// An adopted paused guest couldn't report its capabilities until now.
+			info, infoErr := queryAgentInfo(ctx, ag)
+			vm.mu.Lock()
+			vm.AgentInfo, vm.AgentInfoErr = info, infoErr
+			vm.mu.Unlock()
+		}
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, guestSyncTimeout)
+	defer cancel()
+	return vm.syncGuest(syncCtx)
+}
+
 // Stop powers off the VM after a guest sync. A warm VM must be resumed and
 // synced again: writes can land after the pre-PAUSE sync but before PAUSE
 // parks its vCPUs. Even if this final sync fails, the VM is powered off.
@@ -1455,40 +1492,11 @@ func (e *Engine) Stop(ctx context.Context, id string) error {
 	warm := vm.Thermal == "warm"
 	vm.mu.Unlock()
 
-	var syncErr error
-	if warm {
-		// Resume directly while launchMu is held: calling e.Resume would
-		// reacquire it and deadlock. Failure still powers off the VM.
-		resumeCtx, resumeCancel := context.WithTimeout(ctx, 3*time.Second)
-		_, resumeErr := controlCmd(resumeCtx, vm.CtlSockUDS, "RESUME")
-		resumeCancel()
-		if resumeErr != nil {
-			syncErr = fmt.Errorf("resume for guest sync: %w", resumeErr)
-		} else {
-			vm.mu.Lock()
-			vm.Thermal = "hot"
-			ag, unasked := vm.Agent, errors.Is(vm.AgentInfoErr, errAgentInfoPaused)
-			vm.mu.Unlock()
-			vm.persist()
-			if unasked {
-				// The guest could not answer INFO while adopted paused;
-				// refresh its capabilities now that its vCPUs can run.
-				info, infoErr := queryAgentInfo(ctx, ag)
-				vm.mu.Lock()
-				vm.AgentInfo, vm.AgentInfoErr = info, infoErr
-				vm.mu.Unlock()
-			}
-		}
-	}
-	if syncErr == nil {
-		syncCtx, cancel := context.WithTimeout(ctx, guestSyncTimeout)
-		syncErr = vm.syncGuest(syncCtx)
-		cancel()
-	}
+	syncErr := vm.syncBeforePowerOff(ctx, warm)
 	e.powerOffLocked(vm)
 	slog.Info("krucible sandbox stopped (powered off)", "id", id)
 	if syncErr != nil {
-		slog.Warn("krucible stop: guest sync failed; VM powered off", "id", id, "error", syncErr)
+		slog.Warn("krucible.stop.guest_sync_failed", "id", id, "error", syncErr)
 		return &UncleanStopError{Reason: syncErr}
 	}
 	return nil
@@ -1508,7 +1516,7 @@ func (e *Engine) Start(ctx context.Context, id string) error {
 		return nil
 	}
 	vm.mu.Unlock()
-	if err := e.launch(ctx, vm, ""); err != nil {
+	if err := e.launch(ctx, vm, "", false); err != nil {
 		e.delSandboxPolicy(vm) // a failed restart must not leave an unused grant
 		return fmt.Errorf("start (fresh boot): %w", err)
 	}
