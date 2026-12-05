@@ -21,6 +21,9 @@ const (
 	headerProxyPath    = "Bhatti-Proxy-Path"
 	headerGrantSandbox = "Bhatti-Grant-Sandbox"
 	headerMisdirected  = "Bhatti-Misdirected"
+	// headerForwardAPI marks a request the ingress already routed to the API. The owner must not route it by Host
+	// again: a call from the ingress's unix socket carries Host "unix", which domain mode would answer with 404.
+	headerForwardAPI = "Bhatti-Forward-API"
 )
 
 // Forwarder sends a whole request to another member. A non-nil return means
@@ -107,6 +110,9 @@ func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node
 			}
 			if p.In.Context().Value(pathProxyKey) != nil {
 				out.Header.Set(headerProxyPath, "1")
+			}
+			if p.In.Context().Value(publicProxyForwardKey) == nil {
+				out.Header.Set(headerForwardAPI, "1")
 			}
 			if out.Body != nil {
 				out.Header.Set("Expect", "100-continue")
@@ -256,6 +262,7 @@ func stripMemberHeaders(h http.Header) {
 	h.Del(headerClientAddr)
 	h.Del(headerPlace)
 	h.Del(headerProxyPath)
+	h.Del(headerForwardAPI)
 	h.Del(headerGrantSandbox)
 	h.Del(headerMisdirected)
 }

@@ -21,9 +21,10 @@ const (
 )
 
 const (
-	forwardSchemeKey  contextKey = "forward_scheme"
-	pathProxyKey      contextKey = "path_proxy"
-	routedResourceKey contextKey = "routed_resource"
+	forwardSchemeKey      contextKey = "forward_scheme"
+	pathProxyKey          contextKey = "path_proxy"
+	routedResourceKey     contextKey = "routed_resource"
+	publicProxyForwardKey contextKey = "public_proxy_forward"
 )
 
 // MemberHandler is served only on the mTLS mux listener. Don't infer trust
@@ -52,6 +53,11 @@ func (s *Server) MemberHandler() http.Handler {
 			if r.Header.Get(headerProxyPath) == "1" && s.publicProxy != nil {
 				r.Header.Del(headerProxyPath)
 				s.publicProxy.serveHTTPPathBased(w, r)
+				return
+			}
+			if r.Header.Get(headerForwardAPI) == "1" {
+				r.Header.Del(headerForwardAPI)
+				s.handler.ServeHTTP(w, r)
 				return
 			}
 		}

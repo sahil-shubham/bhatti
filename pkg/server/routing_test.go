@@ -312,6 +312,38 @@ func TestClusterOwnerRoutingHTTPAndWebSockets(t *testing.T) {
 	}
 }
 
+// The on-box CLI talks to the unix socket with Host "unix". When the sandbox lives on another member, the owner must
+// serve the forwarded call as the API it already is, not route it by Host again (domain mode would answer 404).
+func TestClusterUnixSocketIngressForwardsAPI(t *testing.T) {
+	m, _ := newRoutingPair(t, "")
+	sb := routingSandbox(t, m[1], m[1], "sandbox-unix", "unix-owned")
+	dir, err := os.MkdirTemp("/tmp", "bs") // AF_UNIX path cap rules out t.TempDir()
+	mustRouteTest(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "api.sock")
+	ln, err := net.Listen("unix", sock)
+	mustRouteTest(t, err)
+	hs := &http.Server{Handler: m[0].srv}
+	go func() { _ = hs.Serve(ln) }()
+	t.Cleanup(func() { hs.Close() })
+	client := &http.Client{Timeout: routingWait, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		},
+	}}
+	req, err := http.NewRequestWithContext(t.Context(), "POST", "http://unix/sandboxes/"+sb.Name+"/exec", strings.NewReader(`{"cmd":["echo"]}`))
+	mustRouteTest(t, err)
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	resp, err := client.Do(req)
+	mustRouteTest(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	mustRouteTest(t, err)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "second ran this") {
+		t.Fatalf("exec through the first member's unix socket: %d %s", resp.StatusCode, body)
+	}
+}
+
 func TestClusterOwnerRoutingAfterBarrier(t *testing.T) {
 	for _, staleOwner := range []bool{false, true} {
 		name := "missing"
