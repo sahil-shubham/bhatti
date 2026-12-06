@@ -11,6 +11,7 @@ import (
 
 const commandV1 = 1
 const commandV2 = 2
+const commandV3 = 3
 
 const (
 	cmdCreateSandbox         = "sandbox.create"
@@ -238,6 +239,7 @@ var commandRegistry = map[commandKey]commandHandler{
 	{cmdSetMemberCapacity, commandV1}:      mutation(applySetMemberCapacity),
 	{cmdSetMemberDown, commandV1}:          mutation(applySetMemberDown),
 	{cmdReserveSandbox, commandV2}:         mutation(applyReservePlacedSandbox),
+	{cmdReserveSandbox, commandV3}:         withResult(applyReserveWithPlacement),
 	{cmdExpireReservations, commandV1}:     mutation(applyExpireReservations),
 	{cmdCreateImage, commandV2}:            mutation(applyCreateOwnedImage),
 	{cmdStampNode, commandV2}:              mutation(applyStampNodeWithAssets),

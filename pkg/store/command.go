@@ -64,18 +64,32 @@ func (s *Store) SetCommandGate(gate func(typ string, version int) error) {
 	s.commandGate.Store(&gate)
 }
 
-func (s *Store) propose(ctx context.Context, typ string, version int, args, ret any) error {
-	handler, ok := commandRegistry[commandKey{typ, version}]
+func (s *Store) commandForProposal(key commandKey) (commandHandler, error) {
+	handler, ok := commandRegistry[key]
 	if !ok {
-		return unknownCommand(typ, version)
+		return commandHandler{}, unknownCommand(key.typ, key.version)
 	}
 	// The gate may consult membership on this replica; don't hold dbMu while
 	// calling it. Once a command is committed, apply must never recheck it.
 	if gate := s.commandGate.Load(); gate != nil {
-		if err := (*gate)(typ, version); err != nil {
-			return &ClusterUpgradePending{Type: typ, Version: version, Cause: err}
+		if err := (*gate)(key.typ, key.version); err != nil {
+			return commandHandler{}, &ClusterUpgradePending{Type: key.typ, Version: key.version, Cause: err}
 		}
 	}
+	return handler, nil
+}
+
+func (s *Store) propose(ctx context.Context, typ string, version int, args, ret any) error {
+	key := commandKey{typ, version}
+	handler, err := s.commandForProposal(key)
+	if err != nil {
+		return err
+	}
+	return s.proposeAllowed(ctx, key, handler, args, ret)
+}
+
+func (s *Store) proposeAllowed(ctx context.Context, key commandKey, handler commandHandler, args, ret any) error {
+	typ, version := key.typ, key.version
 	s.dbMu.RLock()
 	if s.closed {
 		s.dbMu.RUnlock()

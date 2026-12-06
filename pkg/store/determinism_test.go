@@ -247,11 +247,23 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	must(s.AttachPersistentVolume(ctx, "usr", "data", "boot", "/data", true))
 	must(s.DetachAllPersistentVolumesForSandbox(ctx, "boot"))
 	must(s.SetMemberCordoned(ctx, "member-a", false))
-	must(s.ReserveSandbox(boundary, Reservation{ID: "leased", UserID: "usr", Name: "leased", Node: "member-a",
-		MaxSandboxes: 8, Lease: time.Minute, SiblingNetwork: true}))
+	must(s.propose(boundary, cmdReserveSandbox, commandV2, Reservation{ID: "leased", UserID: "usr", Name: "leased", Node: "member-a",
+		MaxSandboxes: 8, Lease: time.Minute, SiblingNetwork: true}, nil))
 	must(s.AttachPlacedVolume(boundary, "usr", "data", "leased", "/leased", true))
 	must(s.SetMemberDown(later, "member-a", true))
 	must(s.ExpireReservations(later))
+	must(s.SetMemberDown(later, "member-a", false))
+	must(s.EnrollMember(ctx, Member{Name: "member-b", Address: "member-b:7443", Role: "member"}))
+	must(s.SetMemberCapacity(ctx, "member-b", 12, 32768, 12, 16384))
+	balanced := Reservation{ID: "balanced", UserID: "usr", Name: "balanced", CPUs: 8, MaxSandboxes: 8, Lease: time.Minute}
+	var capacity *SandboxCapacityUnavailable
+	if node, supported, err := s.ReserveSandboxWithPlacement(boundary, balanced, []string{"missing"}); node != "" || !supported || !errors.As(err, &capacity) {
+		t.Fatalf("reserve with no eligible member: got %q, %t, %v; want capacity refusal", node, supported, err)
+	}
+	if node, supported, err := s.ReserveSandboxWithPlacement(boundary, balanced, []string{"member-b", "member-a"}); node != "member-a" || !supported || err != nil {
+		t.Fatalf("reserve with placement: got %q, %t, %v; want member-a", node, supported, err)
+	}
+	must(s.ReleaseSandbox(later, balanced.ID))
 	must(s.CreatePersistentVolume(ctx, PersistentVolume{ID: "unused-pv", UserID: "usr", Name: "unused", Node: "member-a", Status: "ready"}))
 	must(s.AttachPersistentVolume(ctx, "usr", "unused", "missing", "/unused", false))
 	if n, err := s.DetachOrphanedPersistentVolumes(ctx, "member-a"); err != nil || n != 1 {

@@ -488,6 +488,20 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		errResp(w, 400, "invalid sandbox name")
 		return
 	}
+	reserved, ok := s.acceptPlacementReservation(w, r, req.Name)
+	if !ok {
+		return
+	}
+	var info engine.SandboxInfo
+	pendingID := reserved.ID
+	defer func() {
+		if pendingID != "" {
+			s.releaseSandbox(r.Context(), pendingID, info.EngineID)
+		}
+	}()
+	if pendingID != "" {
+		req.Name = reserved.Name
+	}
 
 	// Load snapshot from store
 	snap, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.SnapshotRecord, error) {
@@ -567,9 +581,12 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		sandboxName = snapName + "-" + genID()[:6]
 	}
 
-	sbID := genID()
+	sbID, engineID := reserved.ID, reserved.EngineID
+	if sbID == "" {
+		sbID, engineID = genID(), genID()
+	}
 	sb := store.Sandbox{
-		ID: sbID, Name: sandboxName, EngineID: genID(), CreatedBy: user.ID, Node: s.nodeName,
+		ID: sbID, Name: sandboxName, EngineID: engineID, CreatedBy: user.ID, Node: s.nodeName,
 		KeepHot: req.KeepHot, CPUs: float64(m.Vcpus), MemoryMB: int(m.MemMiB),
 	}
 	memory := m.Type != "filesystem"
@@ -594,13 +611,7 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 	if !s.placeSandbox(w, r, &sb, constraints, false, checkLocal) {
 		return
 	}
-	var info engine.SandboxInfo
-	committed := false
-	defer func() {
-		if !committed {
-			s.releaseSandbox(r.Context(), sbID, info.EngineID)
-		}
-	}()
+	pendingID = sbID
 
 	bootCtx := engine.WithReservedEngineID(r.Context(), sb.EngineID)
 	info, err = sr.ResumeFromManifestJSON(bootCtx, snapDir, []byte(snap.ManifestJSON), sandboxName, user.ID)
@@ -661,7 +672,7 @@ func (s *Server) handleSnapshotResume(w http.ResponseWriter, r *http.Request) {
 		errRespInternal(w, r, "store sandbox failed", err)
 		return
 	}
-	committed = true
+	pendingID = ""
 	var grants []store.SecretGrant
 	if memory {
 		// The restored guest trusts its source's CA and holds its placeholders.

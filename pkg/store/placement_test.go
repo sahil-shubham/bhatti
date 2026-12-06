@@ -40,6 +40,22 @@ func TestPlacementOrder(t *testing.T) {
 	}
 }
 
+func TestPlacementRanksProjectedLoadWithoutChargingInflightBudget(t *testing.T) {
+	members := []Member{
+		{Name: "fast", Role: "member", Threads: 24, VCPUBudget: 24, MemoryBudgetMB: 8192},
+		{Name: "slow", Role: "member", Threads: 12, VCPUBudget: 12, MemoryBudgetMB: 8192},
+	}
+	load := map[string]NodeLoad{"fast": {VCPUs: 6}, "slow": {VCPUs: 2}}
+	c := PlacementConstraints{CPUs: 4, MemoryMB: 1024}
+	if got, err := Place(members, load, c); err != nil || !slices.Equal(got, []string{"fast", "slow"}) {
+		t.Fatalf("post-placement fractions 10/24 and 6/12: got %v, %v; want fast first", got, err)
+	}
+	c.InFlight = map[string]NodeLoad{"fast": {VCPUs: 24}}
+	if got, err := Place(members, load, c); err != nil || !slices.Equal(got, []string{"slow", "fast"}) {
+		t.Fatalf("in-flight tally should move fast to the end, not remove it: got %v, %v", got, err)
+	}
+}
+
 func TestPlacementWeightsHardwareThreads(t *testing.T) {
 	members := []Member{
 		{Name: "24-thread", Role: "member", Threads: 24, VCPUBudget: 36, MemoryBudgetMB: 64 << 10},

@@ -30,6 +30,10 @@ func (l NodeLoad) fits(cpus float64, memory, vcpuBudget, memoryBudget int) bool 
 	return max(cpus, 1) <= float64(vcpuBudget)-l.VCPUs && memory <= memoryBudget-l.MemoryMB
 }
 
+func (l NodeLoad) cpuFractionAfter(cpus float64, threads int) float64 {
+	return (l.VCPUs + max(cpus, 1)) / float64(threads)
+}
+
 func (s *Store) NodeLoad(ctx context.Context) (map[string]NodeLoad, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
@@ -107,17 +111,47 @@ type PlacementConstraints struct {
 	VolumeNodes    []string
 	ImageNodes     []string
 	SiblingNodes   []string
+	// InFlight can change the ranking, but only committed allocations consume budget.
+	InFlight map[string]NodeLoad
 }
 
 var ErrVolumesOnDifferentNodes = errors.New("requested volumes are on different nodes")
 
+type placementCandidate struct {
+	name        string
+	cpuFraction float64
+	freeMemory  int
+}
+
+func comparePlacement(a, b placementCandidate) int {
+	if n := cmp.Compare(a.cpuFraction, b.cpuFraction); n != 0 {
+		return n
+	}
+	if n := cmp.Compare(b.freeMemory, a.freeMemory); n != 0 {
+		return n
+	}
+	return cmp.Compare(a.name, b.name)
+}
+
 func Place(members []Member, load map[string]NodeLoad, c PlacementConstraints) ([]string, error) {
+	nodes, fitting, err := placementOrder(members, load, c, false)
+	return nodes[:fitting], err
+}
+
+// PlacementOrder lists the members that meet the request's hard constraints.
+// The fitting prefix is ranked using the local replica; members outside that
+// prefix can still fit by the time a placement command reaches apply.
+func PlacementOrder(members []Member, load map[string]NodeLoad, c PlacementConstraints) (nodes []string, fitting int, err error) {
+	return placementOrder(members, load, c, true)
+}
+
+func placementOrder(members []Member, load map[string]NodeLoad, c PlacementConstraints, includeUnavailable bool) ([]string, int, error) {
 	var volumeNode string
 	if len(c.VolumeNodes) > 0 {
 		volumeNode = c.VolumeNodes[0]
 		for _, node := range c.VolumeNodes[1:] {
 			if node != volumeNode {
-				return nil, ErrVolumesOnDifferentNodes
+				return nil, 0, ErrVolumesOnDifferentNodes
 			}
 		}
 	}
@@ -126,26 +160,28 @@ func Place(members []Member, load map[string]NodeLoad, c PlacementConstraints) (
 		siblingNode = c.SiblingNodes[0]
 		for _, node := range c.SiblingNodes[1:] {
 			if node != siblingNode {
-				return nil, nil
+				return nil, 0, nil
 			}
 		}
-	}
-	type candidate struct {
-		name        string
-		cpuFraction float64
-		freeMemory  int
 	}
 	var legacyOwner string
 	if _, ok := load[""]; ok {
 		legacyOwner = OriginalMember(members)
 	}
-	var eligible []candidate
+	var eligible []placementCandidate
+	var unavailable []string
 	for _, m := range members {
-		if m.Role != "member" || m.Cordoned || m.Down || m.Threads <= 0 ||
+		if m.Role != "member" ||
 			(c.SourceNode != "" && m.Name != c.SourceNode) || (volumeNode != "" && m.Name != volumeNode) ||
 			(siblingNode != "" && m.Name != siblingNode) ||
 			(c.ReadyCopyNodes != nil && !slices.Contains(c.ReadyCopyNodes, m.Name)) ||
 			(c.ImageNodes != nil && !slices.Contains(c.ImageNodes, m.Name)) {
+			continue
+		}
+		if m.Cordoned || m.Down || m.Threads <= 0 {
+			if includeUnavailable {
+				unavailable = append(unavailable, m.Name)
+			}
 			continue
 		}
 		used := load[m.Name]
@@ -154,21 +190,17 @@ func Place(members []Member, load map[string]NodeLoad, c PlacementConstraints) (
 			used.MemoryMB += load[""].MemoryMB
 		}
 		if used.fits(c.CPUs, c.MemoryMB, m.VCPUBudget, m.MemoryBudgetMB) {
-			eligible = append(eligible, candidate{m.Name, used.VCPUs / float64(m.Threads), m.MemoryBudgetMB - used.MemoryMB})
+			pending := c.InFlight[m.Name]
+			used.VCPUs += pending.VCPUs
+			eligible = append(eligible, placementCandidate{m.Name, used.cpuFractionAfter(c.CPUs, m.Threads), m.MemoryBudgetMB - used.MemoryMB - pending.MemoryMB})
+		} else if includeUnavailable {
+			unavailable = append(unavailable, m.Name)
 		}
 	}
-	slices.SortFunc(eligible, func(a, b candidate) int {
-		if n := cmp.Compare(a.cpuFraction, b.cpuFraction); n != 0 {
-			return n
-		}
-		if n := cmp.Compare(b.freeMemory, a.freeMemory); n != 0 {
-			return n
-		}
-		return cmp.Compare(a.name, b.name)
-	})
-	nodes := make([]string, len(eligible))
+	slices.SortFunc(eligible, comparePlacement)
+	nodes := make([]string, len(eligible), len(eligible)+len(unavailable))
 	for i, m := range eligible {
 		nodes[i] = m.name
 	}
-	return nodes, nil
+	return append(nodes, unavailable...), len(eligible), nil
 }

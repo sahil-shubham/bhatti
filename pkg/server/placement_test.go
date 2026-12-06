@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -94,7 +96,7 @@ func newPlacementPair(t *testing.T, failDial bool, beforeRemote func(*placementT
 	}
 	placementMust(t, a.store.CreateUser(ctx, store.User{
 		ID: "owner", Name: "owner", APIKeyHash: sha256Hex(testAPIKey),
-		MaxSandboxes: 18, MaxCPUsPerSandbox: 8, MaxMemoryMBPerSandbox: 4096,
+		MaxSandboxes: 24, MaxCPUsPerSandbox: 8, MaxMemoryMBPerSandbox: 4096,
 	}))
 	for _, m := range []*placementTestMember{a, b} {
 		n, err := cluster.Start(cluster.NodeConfig{Name: m.name, DataDir: m.dir, Advertise: m.addr,
@@ -181,6 +183,250 @@ func TestClusterPlacementBurstSpreadsAcrossMembers(t *testing.T) {
 	if d := counts[a.name] - counts[b.name]; d < -1 || d > 1 {
 		t.Fatalf("burst of %d placed %v, want an even split", burst, counts)
 	}
+}
+
+type placementTestReplicator func(context.Context, []byte) ([]byte, error)
+
+func (f placementTestReplicator) Propose(ctx context.Context, data []byte) ([]byte, error) {
+	return f(ctx, data)
+}
+
+func setWeightedPlacementCapacity(t *testing.T, ctx context.Context, a, b *placementTestMember) {
+	t.Helper()
+	placementMust(t, a.store.SetMemberCapacity(ctx, a.name, 24, 32<<10, 48, 32<<10))
+	placementMust(t, a.store.SetMemberCapacity(ctx, b.name, 12, 32<<10, 24, 32<<10))
+	placementMust(t, b.node.Barrier(ctx))
+}
+
+func advertisePlacementVersions(t *testing.T, ctx context.Context, a, b *placementTestMember, peerVersion int) {
+	t.Helper()
+	members, err := a.store.ListMembers(ctx)
+	placementMust(t, err)
+	for _, m := range members {
+		m.CommandVersions = a.store.MaxCommandVersions()
+		if m.Name == b.name {
+			m.CommandVersions["sandbox.reserve"] = peerVersion
+		}
+		placementMust(t, a.store.UpsertMember(ctx, m))
+	}
+	placementMust(t, b.node.Barrier(ctx))
+	for _, m := range []*placementTestMember{a, b} {
+		m.store.SetCommandGate(func(typ string, version int) error {
+			members, err := m.store.ListMembers(ctx)
+			if err != nil {
+				return err
+			}
+			for _, peer := range members {
+				if peer.CommandVersions[typ] < version {
+					return fmt.Errorf("%s does not support %s v%d", peer.Name, typ, version)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+func TestClusterPlacementUsesVersionSupportedByAllMembers(t *testing.T) {
+	t.Parallel()
+	for _, version := range []int{2, 3} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ctx, a, b := newPlacementPair(t, false, nil)
+			advertisePlacementVersions(t, ctx, a, b, version)
+			var proposals, proposedVersion atomic.Int32
+			for _, m := range []*placementTestMember{a, b} {
+				m.store.SetReplicator(placementTestReplicator(func(ctx context.Context, data []byte) ([]byte, error) {
+					var cmd store.Command
+					if err := json.Unmarshal(data, &cmd); err != nil {
+						return nil, err
+					}
+					if cmd.Type == "sandbox.reserve" {
+						proposedVersion.Store(int32(cmd.Version))
+						proposals.Add(1)
+					}
+					return m.node.Propose(ctx, data)
+				}))
+			}
+			resp := admissionRequest(a.srv, ctx, http.MethodPost, "/sandboxes", `{"name":"upgrade"}`)
+			if resp.Code != http.StatusCreated {
+				t.Fatalf("create with advertised v%d support: %d %s", version, resp.Code, resp.Body)
+			}
+			if n := proposals.Load(); n != 1 {
+				t.Fatalf("create sent %d reservation proposals; want one", n)
+			}
+			if got := int(proposedVersion.Load()); got != version {
+				t.Fatalf("proposed v%d; want v%d", got, version)
+			}
+		})
+	}
+}
+
+func TestClusterPlacementBalancesAcrossIngresses(t *testing.T) {
+	t.Parallel()
+	for _, burst := range []int{6, 9} {
+		t.Run(fmt.Sprint(burst), func(t *testing.T) {
+			ctx, a, b := newPlacementPair(t, false, nil)
+			setWeightedPlacementCapacity(t, ctx, a, b)
+			counts := runWeightedPlacementBurst(t, ctx, a, b, burst)
+			if counts[a.name] != 2*burst/3 || counts[b.name] != burst/3 {
+				t.Fatalf("burst of %d placed %v, want %d/%d", burst, counts, 2*burst/3, burst/3)
+			}
+		})
+	}
+}
+
+func TestClusterPlacementFillsCombinedBudgetAcrossIngresses(t *testing.T) {
+	t.Parallel()
+	ctx, a, b := newPlacementPair(t, false, nil)
+	setWeightedPlacementCapacity(t, ctx, a, b)
+	for _, m := range []*placementTestMember{a, b} {
+		m.srv.limiter = generousLimits()
+	}
+	if counts := runWeightedPlacementBurst(t, ctx, a, b, 18); counts[a.name] != 12 || counts[b.name] != 6 {
+		t.Fatalf("burst did not fill both budgets: %v", counts)
+	}
+	resp := admissionRequest(b.srv, ctx, http.MethodPost, "/sandboxes", `{"name":"over-budget","cpus":4,"memory_mb":1024}`)
+	if resp.Code != http.StatusServiceUnavailable || !strings.Contains(resp.Body.String(), `"code":"capacity_unavailable"`) {
+		t.Fatalf("after filling both budgets: %d %s", resp.Code, resp.Body)
+	}
+}
+
+func runWeightedPlacementBurst(t *testing.T, ctx context.Context, a, b *placementTestMember, burst int) map[string]int {
+	t.Helper()
+	members := []*placementTestMember{a, b}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	responses := make([]*httptest.ResponseRecorder, burst)
+	for i := range burst {
+		wg.Go(func() {
+			<-start
+			body := fmt.Sprintf(`{"name":"burst-%d","cpus":4,"memory_mb":1024}`, i)
+			responses[i] = admissionRequest(members[i%2].srv, ctx, http.MethodPost, "/sandboxes", body)
+		})
+	}
+	close(start)
+	wg.Wait()
+	counts := make(map[string]int)
+	for i, resp := range responses {
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("create %d: %d %s while the cluster still has room for its reservation", i, resp.Code, resp.Body)
+		}
+		sb, err := a.store.GetActiveSandboxByName(ctx, "owner", fmt.Sprintf("burst-%d", i))
+		placementMust(t, err)
+		counts[sb.Node]++
+	}
+	return counts
+}
+
+func TestClusterPlacementRetainsCapacityHiddenByInflightTally(t *testing.T) {
+	t.Parallel()
+	ctx, a, b := newPlacementPair(t, false, func(m *placementTestMember, r *http.Request) error {
+		// The choice was valid when forwarded, but another boot won its room.
+		return m.store.CreateSandbox(r.Context(), store.Sandbox{
+			ID: "competing", Name: "competing", Node: m.name, Status: "running", CPUs: 12, MemoryMB: 1024,
+		})
+	})
+	advertisePlacementVersions(t, ctx, a, b, 2)
+	a.srv.placing.mu.Lock()
+	a.srv.placing.record(a.name, 12, 1024, time.Now())
+	a.srv.placing.mu.Unlock()
+	resp := admissionRequest(a.srv, ctx, http.MethodPost, "/sandboxes", `{"name":"still-room"}`)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("in-flight estimate hid room on %s: %d %s", a.name, resp.Code, resp.Body)
+	}
+	// Bravo's replica may not have applied the commit yet when the ingress answers.
+	placementMust(t, b.node.Barrier(ctx))
+	assertPlacementOwner(t, ctx, b, "still-room", a.name)
+}
+
+func TestClusterPlacementUsesCommitCapacityWhenIngressSeemsFull(t *testing.T) {
+	t.Parallel()
+	ctx, a, b := newPlacementPair(t, false, nil)
+	for _, m := range []*placementTestMember{a, b} {
+		placementMust(t, a.store.CreateSandbox(ctx, store.Sandbox{
+			ID: m.name, Name: m.name, Node: m.name, Status: "running", CPUs: 12, MemoryMB: 1024,
+		}))
+	}
+	a.store.SetReplicator(placementTestReplicator(func(ctx context.Context, data []byte) ([]byte, error) {
+		var cmd store.Command
+		if err := json.Unmarshal(data, &cmd); err != nil {
+			return nil, err
+		}
+		if cmd.Type == "sandbox.reserve" {
+			// Neither member fit at ingress. A stop wins the race with apply.
+			if err := a.store.StopSandbox(ctx, a.name); err != nil {
+				return nil, err
+			}
+		}
+		return a.node.Propose(ctx, data)
+	}))
+	resp := admissionRequest(a.srv, ctx, http.MethodPost, "/sandboxes", `{"name":"opened-at-commit"}`)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("create with capacity freed before apply: %d %s", resp.Code, resp.Body)
+	}
+	assertPlacementOwner(t, ctx, a, "opened-at-commit", a.name)
+}
+
+func TestClusterPlacementReservationHeaderTrust(t *testing.T) {
+	t.Parallel()
+	ctx, a, b := newPlacementPair(t, false, nil)
+	r := store.Reservation{ID: "reserved", Name: "pending", UserID: "owner", Node: b.name, EngineID: "boot",
+		CPUs: 1, MemoryMB: 1024, MaxSandboxes: 24, Lease: time.Minute}
+	placementMust(t, a.store.ReserveSandbox(ctx, r))
+	request := func(name string) *http.Request {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/sandboxes", strings.NewReader(fmt.Sprintf(`{"name":%q}`, name)))
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req.Header.Set(headerPlace, b.name)
+		req.Header.Set(headerReservation, r.ID)
+		return req
+	}
+
+	wrong := httptest.NewRecorder()
+	placementMust(t, a.srv.forwarder.ForwardTo(wrong, request("other"), b.name))
+	if wrong.Code != http.StatusMisdirectedRequest || b.eng.attempts.Load() != 0 {
+		t.Fatalf("member reused a reservation for another name: %d %s", wrong.Code, wrong.Body)
+	}
+
+	forged := request("public")
+	forged.Header.Set(headerForwardedBy, a.name)
+	public := httptest.NewRecorder()
+	b.srv.ServeHTTP(public, forged)
+	if public.Code != http.StatusCreated {
+		t.Fatalf("public request did not ignore forged member headers: %d %s", public.Code, public.Body)
+	}
+	created, err := a.store.GetActiveSandboxByName(ctx, r.UserID, "public")
+	if err != nil || created.ID == r.ID {
+		t.Fatalf("public request did not get its own sandbox: %+v, %v", created, err)
+	}
+	if pending, err := a.store.SandboxReservationPending(ctx, r.ID); err != nil || !pending {
+		t.Fatalf("original reservation was lost: pending=%t, %v", pending, err)
+	}
+}
+
+func TestClusterPlacementForwardedGeneratedNameUsesReservation(t *testing.T) {
+	t.Parallel()
+	reservationIDs := make(chan string, 1)
+	ctx, a, b := newPlacementPair(t, false, func(_ *placementTestMember, r *http.Request) error {
+		reservationIDs <- r.Header.Get(headerReservation)
+		return nil
+	})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/sandboxes", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	req.Header.Set("Connection", headerReservation) // ingress metadata must survive hop-by-hop header removal
+	resp := httptest.NewRecorder()
+	a.srv.ServeHTTP(resp, req)
+	var created createdSandbox
+	if err := json.Unmarshal(resp.Body.Bytes(), &created); resp.Code != http.StatusCreated || err != nil {
+		t.Fatalf("anonymous forwarded create: %d %s, %v", resp.Code, resp.Body, err)
+	}
+	select {
+	case id := <-reservationIDs:
+		if id == "" || created.ID != id {
+			t.Fatalf("forwarded reservation %q, created %+v", id, created.Sandbox)
+		}
+	default:
+		t.Fatal("anonymous create did not reach the chosen peer")
+	}
+	assertPlacementOwner(t, ctx, a, created.Name, b.name)
 }
 
 func TestClusterPlacementCreateAndResourceConstraints(t *testing.T) {
@@ -295,6 +541,7 @@ func TestClusterPlacementRetriesOnlyPreBootRefusal(t *testing.T) {
 		fill()
 		return fillErr
 	})
+	advertisePlacementVersions(t, ctx, a, b, 2)
 	fill = sync.OnceFunc(func() {
 		fillErr = b.store.CreateSandbox(ctx, store.Sandbox{
 			ID: "competing-boot", Name: "competing-boot", CreatedBy: "another-owner", Node: b.name,
@@ -362,6 +609,26 @@ func TestClusterPlacementDoesNotRetryAfterEngineError(t *testing.T) {
 func TestClusterPlacementRetriesDialFailure(t *testing.T) {
 	t.Parallel()
 	ctx, a, b := newPlacementPair(t, true, nil)
+	var selected []string
+	a.store.SetReplicator(placementTestReplicator(func(ctx context.Context, data []byte) ([]byte, error) {
+		var cmd store.Command
+		if err := json.Unmarshal(data, &cmd); err != nil {
+			return nil, err
+		}
+		result, err := a.node.Propose(ctx, data)
+		if err == nil && cmd.Type == "sandbox.reserve" {
+			var r store.CommandResult
+			if err := json.Unmarshal(result, &r); err != nil {
+				return nil, err
+			}
+			var node string
+			if err := json.Unmarshal(r.Value, &node); err != nil {
+				return nil, err
+			}
+			selected = append(selected, node)
+		}
+		return result, err
+	}))
 	resp := admissionRequest(a.srv, ctx, http.MethodPost, "/sandboxes", `{"name":"dial-fallback"}`)
 	if resp.Code != 201 {
 		t.Fatalf("no fallback on dial failure: %d %s", resp.Code, resp.Body)
@@ -369,6 +636,9 @@ func TestClusterPlacementRetriesDialFailure(t *testing.T) {
 	assertPlacementOwner(t, ctx, a, "dial-fallback", a.name)
 	if b.eng.nextID.Load() != 0 {
 		t.Fatalf("dial failure booted on the unreachable member")
+	}
+	if len(selected) != 2 || selected[0] != b.name || selected[1] != a.name {
+		t.Fatalf("dial failure did not release and re-reserve on the other member: %v", selected)
 	}
 }
 

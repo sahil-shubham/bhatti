@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -46,6 +46,8 @@ type placementRequest struct {
 	members                []store.Member
 	self, target, original string
 	body                   []byte
+	reservationID          string
+	reservation            store.Reservation
 }
 
 func placementFrom(ctx context.Context) *placementRequest {
@@ -83,6 +85,10 @@ func (s *Server) withPlacement(w http.ResponseWriter, r *http.Request) (*http.Re
 		return r, false, true
 	}
 	p := &placementRequest{members: members, self: self, target: target, original: store.OriginalMember(members)}
+	// A target marker can only reach here from the authenticated member listener.
+	if target != "" {
+		p.reservationID = r.Header.Get(headerReservation)
+	}
 	return r.WithContext(context.WithValue(r.Context(), placementContextKey{}, p)), true, true
 }
 
@@ -99,6 +105,28 @@ func readPlacementJSON(r *http.Request, v any) error {
 	}
 	p.body = body
 	return json.NewDecoder(bytes.NewReader(body)).Decode(v)
+}
+
+func (s *Server) acceptPlacementReservation(w http.ResponseWriter, r *http.Request, name string) (store.Reservation, bool) {
+	p := placementFrom(r.Context())
+	if p == nil || p.reservationID == "" {
+		return store.Reservation{}, true
+	}
+	userID := UserFromContext(r.Context()).ID
+	res, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (store.Reservation, error) {
+		return s.store.GetSandboxReservation(ctx, p.reservationID, p.self, userID)
+	})
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		errRespInternal(w, r, "read forwarded reservation failed", err)
+		return store.Reservation{}, false
+	}
+	// An unnamed request gets its generated name from the reservation.
+	if err != nil || (name != "" && res.Name != name) {
+		writeMisdirected(w, r)
+		return store.Reservation{}, false
+	}
+	p.reservation = res
+	return res, true
 }
 
 func (s *Server) placeSandbox(w http.ResponseWriter, r *http.Request, sb *store.Sandbox, c store.PlacementConstraints,
@@ -138,8 +166,12 @@ func (s *Server) placeSandbox(w http.ResponseWriter, r *http.Request, sb *store.
 		c.SiblingNodes = nodes
 	}
 
+	allowLocal := func() bool {
+		return s.allowRequest(w, r) && (checkLocal == nil || checkLocal())
+	}
+
 	for retried := false; ; retried = true {
-		nodes, err := s.placementCandidates(ctx, p, c)
+		nodes, fitting, err := s.placementCandidates(ctx, p, c)
 		if errors.Is(err, store.ErrVolumesOnDifferentNodes) {
 			errRespCode(w, http.StatusConflict, "volumes_on_different_nodes", err.Error())
 			return false
@@ -148,14 +180,65 @@ func (s *Server) placeSandbox(w http.ResponseWriter, r *http.Request, sb *store.
 			errRespInternal(w, r, "place sandbox failed", err)
 			return false
 		}
+		if p.reservationID != "" {
+			// The commit already spent capacity. Recheck local constraints
+			// and use the admitted size rather than reserving a second row.
+			if len(nodes) == 0 || sb.ID != p.reservation.ID || sb.CPUs != p.reservation.CPUs || sb.MemoryMB != p.reservation.MemoryMB {
+				writeMisdirected(w, r)
+				return false
+			}
+			return allowLocal()
+		}
+		for p.target == "" && len(nodes) > 0 {
+			var chosen string
+			var supported bool
+			_, err := s.waitForReservation(ctx, func(ctx context.Context) error {
+				var reserveErr error
+				chosen, supported, reserveErr = s.store.ReserveSandboxWithPlacement(ctx, res, nodes)
+				return reserveErr
+			})
+			if err != nil {
+				s.writeReservationError(w, r, sb, returnExisting, err)
+				return false
+			}
+			if !supported {
+				break // A mixed-version cluster still places with target-side v2 reservations.
+			}
+			if chosen == p.self {
+				if !allowLocal() {
+					s.releaseSandbox(ctx, res.ID, "")
+					return false
+				}
+				return true
+			}
+			if s.forwardPlacement(w, r, p.body, chosen, res.ID) {
+				return false
+			}
+			// No bytes reached the member. Releasing before the next proposal
+			// avoids both a duplicate boot and holding capacity on a failed dial.
+			if err := s.store.ReleaseSandbox(detached(ctx), res.ID); err != nil {
+				errRespInternal(w, r, "release undelivered placement failed", err)
+				return false
+			}
+			i := slices.Index(nodes, chosen)
+			nodes = slices.Delete(nodes, i, i+1)
+			if i < fitting {
+				fitting--
+			}
+			if len(nodes) == 0 {
+				writeCapacityUnavailable(w)
+				return false
+			}
+		}
+		nodes = nodes[:fitting]
 		for _, node := range nodes {
 			if node != p.self {
-				if s.forwardPlacement(w, r, p.body, node) {
+				if s.forwardPlacement(w, r, p.body, node, "") {
 					return false
 				}
 				continue
 			}
-			if !s.allowRequest(w, r) || (checkLocal != nil && !checkLocal()) {
+			if !allowLocal() {
 				return false
 			}
 			err = s.reserveOrWait(ctx, res)
@@ -185,16 +268,16 @@ func (s *Server) placeSandbox(w http.ResponseWriter, r *http.Request, sb *store.
 	}
 }
 
-func (s *Server) placementCandidates(ctx context.Context, p *placementRequest, c store.PlacementConstraints) ([]string, error) {
+func (s *Server) placementCandidates(ctx context.Context, p *placementRequest, c store.PlacementConstraints) ([]string, int, error) {
 	if p.target != "" {
-		// This is the last hop. Apply reads authoritative load for this
-		// member, and this replica checks only its placement eligibility.
+		// Forwarded requests can only run locally. A committed reservation
+		// needs the hard constraints; v2 also checks local member eligibility.
 		for i, m := range p.members {
 			if m.Name == p.self {
-				return store.Place(p.members[i:i+1], nil, c)
+				return store.PlacementOrder(p.members[i:i+1], nil, c)
 			}
 		}
-		return store.Place(nil, nil, c)
+		return store.PlacementOrder(nil, nil, c)
 	}
 	// A burst of creates reads the same load before any of its reservations
 	// commits, so every request picked the same least-loaded member. Choices
@@ -203,21 +286,15 @@ func (s *Server) placementCandidates(ctx context.Context, p *placementRequest, c
 	defer s.placing.mu.Unlock()
 	load, err := s.store.NodeLoad(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	counted := make(map[string]store.NodeLoad, len(load))
-	maps.Copy(counted, load)
-	s.placing.addTo(counted, time.Now())
-	nodes, err := store.Place(p.members, counted, c)
-	if err == nil && len(nodes) == 0 {
-		// A choice can be counted twice for a moment; that may order members,
-		// never refuse a request the committed load still has room for.
-		nodes, err = store.Place(p.members, load, c)
+	now := time.Now()
+	c.InFlight = s.placing.load(now)
+	nodes, fitting, err := store.PlacementOrder(p.members, load, c)
+	if err == nil && fitting > 0 {
+		s.placing.record(nodes[0], c.CPUs, c.MemoryMB, now)
 	}
-	if err == nil && len(nodes) > 0 {
-		s.placing.record(nodes[0], c.CPUs, c.MemoryMB, time.Now())
-	}
-	return nodes, err
+	return nodes, fitting, err
 }
 
 // inflightPlacements remembers this ingress's recent placement choices. A
@@ -238,19 +315,24 @@ type inflightPlacement struct {
 
 const inflightPlacementTTL = 3 * time.Second
 
-func (f *inflightPlacements) addTo(load map[string]store.NodeLoad, now time.Time) {
+func (f *inflightPlacements) load(now time.Time) map[string]store.NodeLoad {
+	var load map[string]store.NodeLoad
 	live := f.entries[:0]
 	for _, e := range f.entries {
 		if now.Sub(e.at) >= inflightPlacementTTL {
 			continue
 		}
 		live = append(live, e)
+		if load == nil {
+			load = make(map[string]store.NodeLoad)
+		}
 		l := load[e.node]
 		l.VCPUs += max(e.cpus, 1)
 		l.MemoryMB += e.memoryMB
 		load[e.node] = l
 	}
 	f.entries = live
+	return load
 }
 
 func (f *inflightPlacements) record(node string, cpus float64, memoryMB int, now time.Time) {
@@ -287,14 +369,18 @@ func writeCapacityUnavailable(w http.ResponseWriter) {
 	errRespCode(w, http.StatusServiceUnavailable, codeCapacityUnavailable, (&store.SandboxCapacityUnavailable{}).Error())
 }
 
-// Only the reservation's explicit refusal, or a proven pre-delivery failure,
-// makes it safe to send the POST to another member.
-func (s *Server) forwardPlacement(w http.ResponseWriter, r *http.Request, body []byte, node string) bool {
+// A committed placement can only be retried after a proven dial failure. The
+// legacy path can also proceed after the target explicitly refuses to reserve.
+func (s *Server) forwardPlacement(w http.ResponseWriter, r *http.Request, body []byte, node, reservationID string) bool {
 	out := r.Clone(r.Context())
 	out.Header.Set(headerPlace, node)
 	out.Body = io.NopCloser(bytes.NewReader(body))
 	out.GetBody = nil
 	out.ContentLength = int64(len(body))
+	if reservationID != "" {
+		out.Header.Set(headerReservation, reservationID)
+		return s.forwarder.ForwardTo(w, out, node) == nil
+	}
 	reply := placementReply{dst: w, headers: make(http.Header)}
 	if err := s.forwarder.ForwardTo(&reply, out, node); err != nil {
 		return false

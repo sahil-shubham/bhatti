@@ -21,6 +21,7 @@ const (
 	headerForwardedBy  = "Bhatti-Forwarded-By"
 	headerClientAddr   = "Bhatti-Client-Addr"
 	headerPlace        = "Bhatti-Place"
+	headerReservation  = "Bhatti-Reservation"
 	headerProxyPath    = "Bhatti-Proxy-Path"
 	headerGrantSandbox = "Bhatti-Grant-Sandbox"
 	headerMisdirected  = "Bhatti-Misdirected"
@@ -137,6 +138,9 @@ func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node
 			out.Header.Set("X-Forwarded-Proto", schemeOf(p.In))
 			if place := p.In.Header.Get(headerPlace); place != "" {
 				out.Header.Set(headerPlace, place)
+				if id := p.In.Header.Get(headerReservation); id != "" {
+					out.Header.Set(headerReservation, id)
+				}
 			}
 			if ref := p.In.Header.Get(headerGrantSandbox); ref != "" {
 				out.Header.Set(headerGrantSandbox, ref)
@@ -294,6 +298,7 @@ func stripMemberHeaders(h http.Header) {
 	h.Del(headerForwardedBy)
 	h.Del(headerClientAddr)
 	h.Del(headerPlace)
+	h.Del(headerReservation)
 	h.Del(headerProxyPath)
 	h.Del(headerForwardAPI)
 	h.Del(headerGrantSandbox)

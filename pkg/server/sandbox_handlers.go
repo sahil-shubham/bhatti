@@ -198,6 +198,17 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		errResp(w, 400, "invalid json: "+err.Error())
 		return
 	}
+	reserved, ok := s.acceptPlacementReservation(w, r, req.Name)
+	if !ok {
+		return
+	}
+	var info engine.SandboxInfo
+	pendingID := reserved.ID
+	defer func() {
+		if pendingID != "" {
+			s.releaseSandbox(r.Context(), pendingID, info.EngineID)
+		}
+	}()
 	handlerPhase("request_parsed")
 
 	if req.From != "" && len(req.Mounts) > 0 {
@@ -227,6 +238,9 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	if req.Name != "" && !isValidName(req.Name) {
 		errResp(w, 400, "invalid sandbox name: must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,62}")
 		return
+	}
+	if pendingID != "" {
+		req.Name = reserved.Name
 	}
 
 	// Validate labels.
@@ -600,9 +614,12 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 
 	handlerPhase("spec_built")
 
-	sbID := genID()
+	sbID, engineID := reserved.ID, reserved.EngineID
+	if sbID == "" {
+		sbID, engineID = genID(), genID()
+	}
 	sb := store.Sandbox{
-		ID: sbID, Name: spec.Name, TemplateID: templateID, EngineID: genID(),
+		ID: sbID, Name: spec.Name, TemplateID: templateID, EngineID: engineID,
 		CreatedBy: user.ID, Node: s.nodeName, KeepHot: req.KeepHot,
 		CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB,
 		Image: spec.Image, Labels: req.Labels, HasInit: spec.Init != "",
@@ -637,13 +654,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 	if !s.placeSandbox(w, r, &sb, constraints, true, checkLocal) {
 		return
 	}
-	var info engine.SandboxInfo
-	committed := false
-	defer func() {
-		if !committed {
-			s.releaseSandbox(r.Context(), sbID, info.EngineID)
-		}
-	}()
+	pendingID = sbID
 	for _, name := range autoVolumes {
 		if err := s.store.CreateVolume(r.Context(), name); err != nil {
 			errRespInternal(w, r, "create template volume failed", err)
@@ -811,7 +822,7 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		errRespInternal(w, r, "store sandbox failed", err)
 		return
 	}
-	committed = true
+	pendingID = ""
 	if src != nil {
 		grants = s.inheritFromSandbox(r.Context(), user.ID, src, sb)
 	}

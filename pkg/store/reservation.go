@@ -21,6 +21,11 @@ type Reservation struct {
 	SiblingNetwork         bool          `json:",omitempty"`
 }
 
+type reservationV3Args struct {
+	Reservation
+	Candidates []string `json:",omitempty"`
+}
+
 const cmdExpireReservations = "sandbox.expire_reservations"
 
 type SandboxNameConflict struct {
@@ -51,12 +56,70 @@ func (s *Store) ReserveSandbox(ctx context.Context, r Reservation) error {
 	return s.propose(ctx, cmdReserveSandbox, commandV1, r, nil)
 }
 
-func applyReserveSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Reservation) error {
-	return reserveSandbox(ctx, tx, r, false)
+// ReserveSandboxWithPlacement chooses and reserves a member in one committed
+// command. If a peer still needs v2, no proposal is made and supported is false.
+func (s *Store) ReserveSandboxWithPlacement(ctx context.Context, r Reservation, candidates []string) (node string, supported bool, err error) {
+	key := commandKey{cmdReserveSandbox, commandV3}
+	handler, err := s.commandForProposal(key)
+	if err != nil {
+		var pending *ClusterUpgradePending
+		if errors.As(err, &pending) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	r.Node = ""
+	err = s.proposeAllowed(ctx, key, handler, reservationV3Args{Reservation: r, Candidates: candidates}, &node)
+	return node, true, err
 }
 
 func applyReservePlacedSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Reservation) error {
-	return reserveSandbox(ctx, tx, r, true)
+	return reserveOnMember(ctx, tx, r)
+}
+
+func applyReserveWithPlacement(ctx context.Context, tx *sql.Tx, _ CommandHeader, r reservationV3Args) (string, error) {
+	if err := checkSandboxReservation(ctx, tx, r.Reservation); err != nil {
+		return "", err
+	}
+	var pinned string
+	if r.SiblingNetwork {
+		// A sibling boot may pin the user after the ingress picked its
+		// candidates. Unstamped pins belong to the original member.
+		var first, last sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT MIN(owner), MAX(owner) FROM (
+			SELECT CASE WHEN node = '' THEN `+originalMemberSQL+` ELSE node END AS owner
+			FROM sandboxes WHERE created_by = ? AND `+siblingSandboxSQL+`)`, r.UserID).Scan(&first, &last)
+		if err != nil {
+			return "", err
+		}
+		if first != last {
+			return "", &SandboxCapacityUnavailable{}
+		}
+		pinned = first.String
+	}
+
+	var best placementCandidate
+	for _, node := range r.Candidates {
+		if pinned != "" && node != pinned {
+			continue
+		}
+		load, err := fittingMemberLoad(ctx, tx, node, r.CPUs, r.MemoryMB)
+		if err != nil {
+			return "", err
+		}
+		if load.threads == 0 {
+			continue
+		}
+		choice := placementCandidate{node, load.used.cpuFractionAfter(r.CPUs, load.threads), load.freeMemory}
+		if best.name == "" || comparePlacement(best, choice) > 0 {
+			best = choice
+		}
+	}
+	if best.name == "" {
+		return "", &SandboxCapacityUnavailable{}
+	}
+	r.Node = best.name
+	return best.name, insertPlacedReservation(ctx, tx, r.Reservation)
 }
 
 // CheckSandboxReservation reads name and quota when placement cannot reach
@@ -87,12 +150,9 @@ func checkSandboxReservation(ctx context.Context, db rowQuerier, r Reservation) 
 	return nil
 }
 
-func reserveSandbox(ctx context.Context, tx *sql.Tx, r Reservation, placed bool) error {
+func applyReserveSandbox(ctx context.Context, tx *sql.Tx, _ CommandHeader, r Reservation) error {
 	if err := checkSandboxReservation(ctx, tx, r); err != nil {
 		return err
-	}
-	if placed {
-		return reserveOnMember(ctx, tx, r)
 	}
 	if r.MaxVCPUs > 0 || r.MaxMemoryMB > 0 {
 		// Paused/warm VMs are still recorded as running: their allocations
@@ -125,34 +185,55 @@ func reserveSandbox(ctx context.Context, tx *sql.Tx, r Reservation, placed bool)
 	return nil
 }
 
-func reserveOnMember(ctx context.Context, tx *sql.Tx, r Reservation) error {
+const memberSandboxOwnerSQL = `node = ? OR (node = '' AND ? = ` + originalMemberSQL + `)`
+
+type fittingMember struct {
+	used                NodeLoad
+	threads, freeMemory int
+}
+
+// A zero thread count means this member cannot take the reservation.
+func fittingMemberLoad(ctx context.Context, tx *sql.Tx, node string, cpus float64, memoryMB int) (fittingMember, error) {
+	var m fittingMember
 	var vcpuBudget, memoryBudget int
-	err := tx.QueryRowContext(ctx, `SELECT vcpu_budget, memory_budget_mb FROM members
+	err := tx.QueryRowContext(ctx, `SELECT threads, vcpu_budget, memory_budget_mb FROM members
 		WHERE name = ? AND role = 'member' AND threads > 0 AND NOT cordoned AND NOT down`,
-		r.Node).Scan(&vcpuBudget, &memoryBudget)
+		node).Scan(&m.threads, &vcpuBudget, &memoryBudget)
 	if errors.Is(err, sql.ErrNoRows) {
-		return &SandboxCapacityUnavailable{}
+		return fittingMember{}, nil
 	}
+	if err != nil {
+		return fittingMember{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT `+nodeAllocationSQL+` FROM sandboxes
+		WHERE (`+memberSandboxOwnerSQL+`) AND `+nodeActiveSQL, node, node).Scan(&m.used.VCPUs, &m.used.MemoryMB); err != nil {
+		return fittingMember{}, fmt.Errorf("count node capacity: %w", err)
+	}
+	if !m.used.fits(cpus, memoryMB, vcpuBudget, memoryBudget) {
+		return fittingMember{}, nil
+	}
+	m.freeMemory = memoryBudget - m.used.MemoryMB
+	return m, nil
+}
+
+func reserveOnMember(ctx context.Context, tx *sql.Tx, r Reservation) error {
+	if err := checkSandboxReservation(ctx, tx, r); err != nil {
+		return err
+	}
+	load, err := fittingMemberLoad(ctx, tx, r.Node, r.CPUs, r.MemoryMB)
 	if err != nil {
 		return err
 	}
-	owner := `node = ? OR (node = '' AND ? = ` + originalMemberSQL + `)`
-	var used NodeLoad
-	if err := tx.QueryRowContext(ctx, `SELECT `+nodeAllocationSQL+` FROM sandboxes
-		WHERE (`+owner+`) AND `+nodeActiveSQL, r.Node, r.Node).Scan(&used.VCPUs, &used.MemoryMB); err != nil {
-		return fmt.Errorf("count node capacity: %w", err)
-	}
-	if !used.fits(r.CPUs, r.MemoryMB, vcpuBudget, memoryBudget) {
+	if load.threads == 0 {
 		return &SandboxCapacityUnavailable{}
 	}
 
-	policy := ""
 	if r.SiblingNetwork {
 		// In-flight boots must participate or concurrent first requests can
 		// establish the same user's sibling network on different members.
 		var other bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes
-			WHERE created_by = ? AND NOT (`+owner+`) AND `+siblingSandboxSQL+`)`,
+			WHERE created_by = ? AND NOT (`+memberSandboxOwnerSQL+`) AND `+siblingSandboxSQL+`)`,
 			r.UserID, r.Node, r.Node).Scan(&other)
 		if err != nil {
 			return err
@@ -160,10 +241,16 @@ func reserveOnMember(ctx context.Context, tx *sql.Tx, r Reservation) error {
 		if other {
 			return &SandboxCapacityUnavailable{}
 		}
+	}
+	return insertPlacedReservation(ctx, tx, r)
+}
+
+func insertPlacedReservation(ctx context.Context, tx *sql.Tx, r Reservation) error {
+	policy := ""
+	if r.SiblingNetwork {
 		policy = `{"siblings":"allow"}`
 	}
-
-	_, err = tx.ExecContext(ctx, `INSERT INTO sandboxes
+	_, err := tx.ExecContext(ctx, `INSERT INTO sandboxes
 		(id, name, engine_id, status, created_by, created_at, node, cpus, memory_mb, lease_expires, net_policy)
 		VALUES (?, ?, ?, 'creating', ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.Name, r.EngineID, r.UserID, now(ctx), r.Node, r.CPUs, r.MemoryMB,
@@ -179,6 +266,17 @@ func (s *Store) SandboxReservationPending(ctx context.Context, id string) (bool,
 	var pending bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes WHERE id = ? AND status = 'creating')`, id).Scan(&pending)
 	return pending, err
+}
+
+// GetSandboxReservation reads a boot reservation on its authenticated owner.
+func (s *Store) GetSandboxReservation(ctx context.Context, id, node, userID string) (Reservation, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	r := Reservation{ID: id, Node: node, UserID: userID}
+	err := s.db.QueryRowContext(ctx, `SELECT name, engine_id, cpus, memory_mb FROM sandboxes
+		WHERE id = ? AND node = ? AND created_by = ? AND status = 'creating'`,
+		id, node, userID).Scan(&r.Name, &r.EngineID, &r.CPUs, &r.MemoryMB)
+	return r, noRows(err, "sandbox reservation %q not found", id)
 }
 
 // CommitSandbox publishes the boot result and sets sb.CreatedAt to the time
