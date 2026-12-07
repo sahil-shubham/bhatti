@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 	"github.com/spf13/cobra"
 )
 
@@ -108,10 +109,15 @@ func putFile(id, guestPath string, in *os.File) error {
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = size
+	// Avoid sending a large upload at all when the ingress or owner refuses
+	// it at the headers. The transport still sends it if a proxy ignores Expect.
+	if size >= 256<<10 {
+		req.Header.Set("Expect", "100-continue")
+	}
 	if apiToken != "" {
 		req.Header.Set("Authorization", "Bearer "+apiToken)
 	}
-	resp, err := httpClient().Do(req)
+	resp, err := httpClient().Do(httpstream.UploadRequest(req))
 	if err != nil {
 		return err
 	}

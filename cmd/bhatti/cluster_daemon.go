@@ -19,6 +19,7 @@ import (
 	"github.com/sahil-shubham/bhatti/pkg"
 	"github.com/sahil-shubham/bhatti/pkg/cluster"
 	"github.com/sahil-shubham/bhatti/pkg/cluster/transport"
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 	"github.com/sahil-shubham/bhatti/pkg/secrets"
 	"github.com/sahil-shubham/bhatti/pkg/server"
 	"github.com/sahil-shubham/bhatti/pkg/store"
@@ -183,7 +184,7 @@ func (s *clusterStack) serveMemberHTTP(handler http.Handler) *http.Server {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Handler: httpstream.EarlyResponses(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// A pooled connection may outlive the membership it negotiated.
 			if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || !s.node.HasRaftMember(r.TLS.PeerCertificates[0].Subject.CommonName) {
 				w.Header().Set("Connection", "close")
@@ -191,7 +192,8 @@ func (s *clusterStack) serveMemberHTTP(handler http.Handler) *http.Server {
 				return
 			}
 			handler.ServeHTTP(w, r)
-		}),
+		})),
+		ConnContext:       httpstream.ConnContext,
 		Protocols:         protocols,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,

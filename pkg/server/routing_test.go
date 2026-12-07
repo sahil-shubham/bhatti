@@ -15,15 +15,19 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/sahil-shubham/bhatti/pkg"
+	"github.com/sahil-shubham/bhatti/pkg/agent"
 	"github.com/sahil-shubham/bhatti/pkg/cluster"
 	"github.com/sahil-shubham/bhatti/pkg/cluster/transport"
 	"github.com/sahil-shubham/bhatti/pkg/engine"
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 	"github.com/sahil-shubham/bhatti/pkg/store"
 )
 
@@ -173,17 +177,20 @@ func newRoutingPair(t *testing.T, guest string, opts ...ServerOption) ([2]*routi
 		api := member.srv.MemberHandler()
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
-		memberHTTP := &http.Server{Protocols: protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		memberHTTP := &http.Server{Protocols: protocols, ConnContext: httpstream.ConnContext, Handler: httpstream.EarlyResponses(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			member.hops.Add(1)
 			if r.Header.Get(headerForwardAPI) == "1" {
 				member.apiHops.Add(1)
 			}
 			api.ServeHTTP(w, r)
-		})}
+		}))}
 		member.memberHTTP = memberHTTP
 		go func() { _ = memberHTTP.Serve(ln) }()
 		t.Cleanup(func() { memberHTTP.Close() })
-		member.pub = httptest.NewServer(member.srv)
+		member.pub = httptest.NewUnstartedServer(httpstream.EarlyResponses(member.srv))
+		member.pub.Config.ConnContext = httpstream.ConnContext
+		member.pub.Listener = httpstream.ServerListener(member.pub.Listener)
+		member.pub.Start()
 		t.Cleanup(member.pub.Close)
 	}
 	return members, group
@@ -322,6 +329,165 @@ func TestClusterOwnerRoutingHTTPAndWebSockets(t *testing.T) {
 			}
 		}()
 	}
+}
+
+type routingFileWriteRejector struct {
+	*routingEngine
+	prefix bool
+	calls  atomic.Int64
+}
+
+const (
+	routingUploadSize   = 64 << 30
+	routingUploadPrefix = 32 << 10
+	routingNoSpace      = "no space: need 64 GiB"
+	routingRefusalBody  = `{"error":"` + routingNoSpace + `: guest filesystem out of space"}` + "\n"
+)
+
+func (e *routingFileWriteRejector) FileWrite(_ context.Context, _, _, _ string, size int64, body io.Reader) error {
+	if size != routingUploadSize {
+		return fmt.Errorf("received Content-Length %d, want %d", size, int64(routingUploadSize))
+	}
+	if e.prefix {
+		// Old lohar preflights the size before reading any frames, but the
+		// host has already started reading HTTP when it discovers the refusal.
+		if _, err := io.CopyN(io.Discard, body, routingUploadPrefix); err != nil {
+			return err
+		}
+	}
+	e.calls.Add(1)
+	return fmt.Errorf("%s: %w", routingNoSpace, agent.ErrNoSpace)
+}
+
+func TestClusterFileWriteEarlyResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prefix bool
+	}{
+		{"before continue", false},
+		{"during upload", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rejecting *routingFileWriteRejector
+			m, _ := newRoutingPair(t, "", WithRateLimits(pkg.RateLimits{Exec: pkg.RateBucket{PerMinute: 600, Burst: 100}}), func(s *Server) {
+				if s.nodeName == "second" {
+					rejecting = &routingFileWriteRejector{routingEngine: s.engine.(*routingEngine), prefix: tc.prefix}
+					s.engine = rejecting
+				}
+			})
+			sb := routingSandbox(t, m[0], m[1], "upload-target", "upload")
+			client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+			t.Cleanup(client.CloseIdleConnections)
+			attempts := int64(20)
+			if tc.prefix {
+				attempts = 100
+			}
+			for i := range attempts {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPut,
+					m[0].pub.URL+"/sandboxes/"+sb.ID+"/files?path=/workspace/huge", io.LimitReader(zeroReader{}, routingUploadSize))
+				mustRouteTest(t, err)
+				req.ContentLength = routingUploadSize
+				req.Host = routingAPI
+				req.Header.Set("Authorization", "Bearer "+testAPIKey)
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Errorf("attempt %d: upload failed instead of returning the owner's 507: %v", i, err)
+					continue
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusInsufficientStorage || string(body) != routingRefusalBody || err != nil {
+					t.Errorf("attempt %d: upload returned %d %q (%v); want 507 %q", i, resp.StatusCode, body, err, routingRefusalBody)
+				}
+			}
+			if got := rejecting.calls.Load(); got != attempts {
+				t.Errorf("owner refused %d requests; want %d", got, attempts)
+			}
+		})
+	}
+}
+
+type routingUploadRaceConn struct {
+	net.Conn
+	wroteHeaders bool
+	sentBody     int
+	reads        int
+	response     chan struct{}
+	writeFailed  chan struct{}
+	deliver      chan struct{}
+}
+
+func (c *routingUploadRaceConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.reads++
+	if c.reads == 2 { // the first TLS record was the owner's 100 Continue
+		close(c.response)
+		<-c.deliver
+	}
+	return n, err
+}
+
+func (c *routingUploadRaceConn) Write(p []byte) (int, error) {
+	if c.sentBody >= routingUploadPrefix {
+		<-c.response
+		close(c.writeFailed)
+		return 0, syscall.EPIPE
+	}
+	n, err := c.Conn.Write(p)
+	if c.wroteHeaders {
+		c.sentBody += n
+	}
+	c.wroteHeaders = true
+	return n, err
+}
+
+func TestClusterFileWriteResponseBeatsUploadWriteError(t *testing.T) {
+	var fault *routingUploadRaceConn
+	forwarder := NewForwarder("first", func(context.Context, string) (net.Conn, error) { return fault, nil })
+	t.Cleanup(forwarder.CloseIdleConnections)
+	m, _ := newRoutingPair(t, "", func(s *Server) {
+		if s.nodeName == "first" {
+			s.forwarder = forwarder
+		} else {
+			s.engine = &routingFileWriteRejector{routingEngine: s.engine.(*routingEngine), prefix: true}
+		}
+	})
+	sb := routingSandbox(t, m[0], m[1], "upload-race", "upload")
+	conn, err := cluster.DialMemberHTTP(t.Context(), m[0].mux, m[0].st, m[1].name)
+	mustRouteTest(t, err)
+	t.Cleanup(func() { conn.Close() })
+	mustRouteTest(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	synctest.Test(t, func(t *testing.T) {
+		fault = &routingUploadRaceConn{
+			Conn: conn, response: make(chan struct{}), writeFailed: make(chan struct{}), deliver: make(chan struct{}),
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut,
+			"http://"+routingAPI+"/sandboxes/"+sb.ID+"/files?path=/workspace/huge", io.LimitReader(zeroReader{}, routingUploadSize))
+		req.ContentLength = routingUploadSize
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			m[0].srv.ServeHTTP(rec, req)
+			close(done)
+		}()
+		select {
+		case <-fault.writeFailed:
+			// The final response is already off the wire, but transport's
+			// reader hasn't been given it yet. Force the racing upload write
+			// to fail first without relying on TCP reset timing.
+			synctest.Wait()
+		case <-done:
+			close(fault.deliver)
+			t.Fatalf("request ended before the racing write: %d %s", rec.Code, rec.Body)
+		}
+		close(fault.deliver)
+		<-done
+		if rec.Code != http.StatusInsufficientStorage || rec.Body.String() != routingRefusalBody {
+			t.Fatalf("racing upload returned %d %q; want 507 %q", rec.Code, rec.Body, routingRefusalBody)
+		}
+	})
 }
 
 func TestClusterMixedVersionOperations(t *testing.T) {

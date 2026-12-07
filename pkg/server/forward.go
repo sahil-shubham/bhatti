@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 	"github.com/sahil-shubham/bhatti/pkg/store"
 )
 
@@ -94,7 +95,7 @@ func NewForwarder(self string, dial func(context.Context, string) (net.Conn, err
 			if err != nil {
 				return nil, &memberDialError{err}
 			}
-			return conn, nil
+			return httpstream.ClientConn(conn), nil
 		},
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 8,
@@ -182,6 +183,7 @@ func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node
 				if out.ContentLength < 0 {
 					out.TransferEncoding = chunkedTransferEncoding
 				}
+				p.Out = httpstream.UploadRequest(out)
 			} else {
 				out.Header.Del("Expect")
 				// Transport otherwise replays bodyless GETs (and requests with
@@ -195,7 +197,7 @@ func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			var notSent *memberDialError
 			if errors.As(err, &notSent) {
-				dialErr = notSent.error
+				dialErr = notSent
 				return
 			}
 			slog.Warn("cluster.forward_failed", "node", node, "error", err)
@@ -210,6 +212,8 @@ func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node
 }
 
 type memberDialError struct{ error }
+
+func (e *memberDialError) Unwrap() error { return e.error }
 
 var (
 	identityTransferEncoding = []string{"identity"}

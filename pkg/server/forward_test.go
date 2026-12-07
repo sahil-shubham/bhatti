@@ -58,7 +58,8 @@ func TestMemberForwarderDialFailureLeavesBodyAndResponseUntouched(t *testing.T) 
 	r := httptest.NewRequestWithContext(t.Context(), "POST", "/some-path", strings.NewReader("streamed input"))
 	rw := trackWriter(httptest.NewRecorder())
 	err := f.ForwardTo(rw, r, "destination")
-	if !errors.Is(err, dialErr) || rw.wroteHeader || len(rw.Header()) != 0 {
+	var notSent *memberDialError
+	if !errors.As(err, &notSent) || !errors.Is(err, dialErr) || rw.wroteHeader || len(rw.Header()) != 0 {
 		t.Fatalf("dial failure wrote a response: err=%v wrote=%v header=%v", err, rw.wroteHeader, rw.Header())
 	}
 	data, err := io.ReadAll(r.Body)

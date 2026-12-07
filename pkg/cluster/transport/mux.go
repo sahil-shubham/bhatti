@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 )
 
 const (
@@ -300,7 +302,7 @@ func (m *mux) configForClient(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 func (m *mux) handshake(raw net.Conn, cfg *tls.Config) {
 	ctx, cancel := context.WithTimeout(m.ctx, handshakeTimeout)
 	defer cancel()
-	conn := tls.Server(raw, cfg)
+	conn := tls.Server(httpstream.ServerConn(raw), cfg)
 	if err := conn.HandshakeContext(ctx); err != nil {
 		slog.Debug("cluster.transport.handshake_failed", "peer", raw.RemoteAddr(), "error", err)
 		raw.Close()

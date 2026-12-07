@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
+	"github.com/sahil-shubham/bhatti/pkg/server"
 )
 
 const noSpaceBody = `{"error":"no space: need 68719476736 bytes (64.0G), 1288490188 bytes (1.2G) available"}`
@@ -36,6 +41,19 @@ func TestFileWriteShowsRejectionWhileStreamingHugeBody(t *testing.T) {
 		io.WriteString(w, noSpaceBody)
 	})
 
+	check := func(t *testing.T) {
+		t.Helper()
+		for i := range 10 {
+			err := putFile("sb", "/home/lohar/huge", f)
+			if err == nil || !strings.Contains(err.Error(), "507") || !strings.Contains(err.Error(), "no space: need 68719476736 bytes") {
+				t.Fatalf("attempt %d: putFile = %v; want the server's 507 message", i, err)
+			}
+			if strings.Contains(err.Error(), `{"error"`) {
+				t.Fatalf("error shows the raw JSON body: %v", err)
+			}
+		}
+	}
+
 	for _, transport := range []string{"tcp", "unix"} {
 		t.Run(transport, func(t *testing.T) {
 			prevURL, prevToken, prevSock := apiURL, apiToken, unixSocketPath
@@ -62,22 +80,47 @@ func TestFileWriteShowsRejectionWhileStreamingHugeBody(t *testing.T) {
 				apiURL, unixSocketPath = "http://unix", sock
 			}
 
-			// A race between the early response and the body write shows up as a
-			// transport error only some of the time, so try repeatedly.
-			for i := range 10 {
-				if _, err := f.Seek(0, io.SeekStart); err != nil {
-					t.Fatal(err)
-				}
-				err := putFile("sb", "/home/lohar/huge", f)
-				if err == nil || !strings.Contains(err.Error(), "507") || !strings.Contains(err.Error(), "no space: need 68719476736 bytes") {
-					t.Fatalf("attempt %d: putFile = %v; want the server's 507 message", i, err)
-				}
-				if strings.Contains(err.Error(), `{"error"`) {
-					t.Fatalf("error shows the raw JSON body: %v", err)
-				}
-			}
+			check(t)
 		})
 	}
+	t.Run("forwarded mid-upload over HTTPS", func(t *testing.T) {
+		serveTLS := func(handler http.Handler) *httptest.Server {
+			srv := httptest.NewUnstartedServer(httpstream.EarlyResponses(handler))
+			srv.Config.ConnContext = httpstream.ConnContext
+			srv.Listener = httpstream.ServerListener(srv.Listener)
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			return srv
+		}
+		owner := serveTLS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Make the owner send 100 and obtain actual upload bytes before
+			// rejecting so both HTTP/1 connections have active writers.
+			if _, err := io.CopyN(io.Discard, r.Body, 32<<10); err != nil {
+				t.Error(err)
+				return
+			}
+			reject.ServeHTTP(w, r)
+		}))
+		dial := tls.Dialer{Config: owner.Client().Transport.(*http.Transport).TLSClientConfig}
+		forwarder := server.NewForwarder("ingress", func(ctx context.Context, _ string) (net.Conn, error) {
+			return dial.DialContext(ctx, "tcp", owner.Listener.Addr().String())
+		})
+		t.Cleanup(forwarder.CloseIdleConnections)
+		ingress := serveTLS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := forwarder.ForwardTo(w, r, "owner"); err != nil {
+				t.Error(err)
+			}
+		}))
+		prevURL, prevToken, prevSock, prevTransport := apiURL, apiToken, unixSocketPath, remoteHTTPTransport
+		t.Cleanup(func() {
+			remoteHTTPTransport.CloseIdleConnections()
+			apiURL, apiToken, unixSocketPath, remoteHTTPTransport = prevURL, prevToken, prevSock, prevTransport
+		})
+		apiURL, apiToken, unixSocketPath = ingress.URL, "", ""
+		remoteHTTPTransport = prevTransport.Clone()
+		remoteHTTPTransport.TLSClientConfig = ingress.Client().Transport.(*http.Transport).TLSClientConfig
+		check(t)
+	})
 }
 
 // A regular-file stdin is streamed from its current offset with the matching

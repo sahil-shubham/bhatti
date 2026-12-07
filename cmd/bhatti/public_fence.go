@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sahil-shubham/bhatti/pkg/cluster"
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 )
 
 // Keep one logical listener and http.Server per address. Fencing closes
@@ -171,17 +172,21 @@ func (l *fencedListener) Close() error {
 }
 
 func servePublic(gate *publicFence, srv *http.Server, tls bool) error {
+	bind := func() (net.Listener, error) { return net.Listen("tcp", srv.Addr) }
+	var ln net.Listener
+	var err error
 	if gate == nil {
-		if tls {
-			return srv.ListenAndServeTLS("", "")
-		}
-		return srv.ListenAndServe()
+		ln, err = bind()
+	} else {
+		ln, err = gate.listen(srv.Addr, bind)
 	}
-	ln, err := gate.listen(srv.Addr, func() (net.Listener, error) { return net.Listen("tcp", srv.Addr) })
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+	ln = httpstream.ServerListener(ln)
+	srv.ConnContext = httpstream.ConnContext
+	srv.Handler = httpstream.EarlyResponses(srv.Handler)
 	if tls {
 		return srv.ServeTLS(ln, "", "")
 	}

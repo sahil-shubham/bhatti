@@ -21,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/sahil-shubham/bhatti/pkg"
+	"github.com/sahil-shubham/bhatti/pkg/httpstream"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
@@ -586,7 +587,14 @@ func (d *cliTCPDialer) dialContext(ctx context.Context, network, addr string) (n
 
 var remoteHTTPTransport = func() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = newCLITCPDialer(30*time.Second, 30*time.Second).dialContext
+	dial := newCLITCPDialer(30*time.Second, 30*time.Second)
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial.dialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return httpstream.ClientConn(conn), nil
+	}
 	return tr
 }()
 
@@ -602,8 +610,13 @@ func baseTransport() http.RoundTripper {
 		sock := unixSocketPath
 		return &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return dialUnixSocket(ctx, sock)
+				conn, err := dialUnixSocket(ctx, sock)
+				if err != nil {
+					return nil, err
+				}
+				return httpstream.ClientConn(conn), nil
 			},
+			ExpectContinueTimeout: time.Second,
 		}
 	}
 	return remoteHTTPTransport
