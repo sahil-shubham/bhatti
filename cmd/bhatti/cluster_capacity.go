@@ -22,7 +22,8 @@ type memberCapacity struct {
 }
 
 func calculateMemberCapacity(threads, memoryMB int, limits pkg.AdmissionConfig) memberCapacity {
-	cpu, memory := threads, max(0, memoryMB-max((memoryMB+19)/20, 1024))
+	// Guest vCPUs are not dedicated threads; admit light oversubscription by default.
+	cpu, memory := 2*threads, max(0, memoryMB-max((memoryMB+19)/20, 1024))
 	if limits.VCPUs > 0 {
 		// Capacity is advertised in whole vCPUs; never round an operator's
 		// configured cap up.

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -534,7 +535,68 @@ func dialUnixSocket(ctx context.Context, sock string) (net.Conn, error) {
 	return conn, nil
 }
 
-// baseTransport dials the unix control socket when configured, else default TCP.
+type cliTCPDialer struct {
+	dialer       net.Dialer
+	lookupIPAddr func(context.Context, string) ([]net.IPAddr, error)
+	totalTimeout time.Duration
+}
+
+func newCLITCPDialer(totalTimeout, keepAlive time.Duration) *cliTCPDialer {
+	return &cliTCPDialer{
+		dialer:       net.Dialer{Timeout: 3 * time.Second, KeepAlive: keepAlive},
+		lookupIPAddr: net.DefaultResolver.LookupIPAddr,
+		totalTimeout: totalTimeout,
+	}
+}
+
+func (d *cliTCPDialer) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.totalTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d.totalTimeout)
+		defer cancel()
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return d.dialer.DialContext(ctx, network, addr)
+	}
+	ips, err := d.lookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: err}
+	}
+	// net.Dialer divides a hostname's whole dial budget among its addresses.
+	// Dial the resolved IPs separately so each gets its own short SYN budget.
+	var firstErr error
+	for _, ip := range ips {
+		conn, err := d.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, firstErr
+}
+
+var remoteHTTPTransport = func() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = newCLITCPDialer(30*time.Second, 30*time.Second).dialContext
+	return tr
+}()
+
+var remoteWSDialer = func() *websocket.Dialer {
+	d := *websocket.DefaultDialer
+	d.NetDialContext = newCLITCPDialer(0, 0).dialContext // bounded by HandshakeTimeout
+	return &d
+}()
+
+// baseTransport dials the unix control socket when configured, else remote TCP.
 func baseTransport() http.RoundTripper {
 	if unixSocketPath != "" {
 		sock := unixSocketPath
@@ -544,7 +606,7 @@ func baseTransport() http.RoundTripper {
 			},
 		}
 	}
-	return http.DefaultTransport
+	return remoteHTTPTransport
 }
 
 // The rate-limit and cluster retry layer wraps the timing transport so
@@ -567,7 +629,7 @@ func wsDialer() *websocket.Dialer {
 			},
 		}
 	}
-	return websocket.DefaultDialer
+	return remoteWSDialer
 }
 
 func setupTiming(cmd *cobra.Command) {

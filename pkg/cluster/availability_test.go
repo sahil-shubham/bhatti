@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"io"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -10,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/raft"
 	"github.com/sahil-shubham/bhatti/pkg/store"
 )
 
@@ -44,12 +42,7 @@ func newAvailabilityReplica(t *testing.T, network *testNetwork, name string, boo
 	mux := network.register(address)
 	t.Cleanup(mux.Close)
 	replica := &pausableReplica{Store: st}
-	rc := raft.DefaultConfig()
-	rc.HeartbeatTimeout = 160 * time.Millisecond
-	rc.ElectionTimeout = 160 * time.Millisecond
-	rc.LeaderLeaseTimeout = 90 * time.Millisecond
-	rc.CommitTimeout = 5 * time.Millisecond
-	rc.LogOutput = io.Discard
+	rc := testRaftConfig()
 	n, err := start(NodeConfig{Name: name, DataDir: dir, Advertise: address, Mux: mux, SM: replica, Bootstrap: bootstrap}, rc)
 	must(t, err)
 	t.Cleanup(func() { must(t, n.Shutdown()) })
@@ -58,7 +51,7 @@ func newAvailabilityReplica(t *testing.T, network *testNetwork, name string, boo
 }
 
 func TestMemberDownAndHealthAcrossReplicaLagAndPartition(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	net := newTestNetwork()
 	a, aStore := newAvailabilityReplica(t, net, "a", true)

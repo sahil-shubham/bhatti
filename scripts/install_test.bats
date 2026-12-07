@@ -1091,6 +1091,59 @@ _installed_state() {
     printf 'tier=%s\n' "$(readlink "$DATA_DIR/images/rootfs-minimal-arm64.ext4" || echo regular-file)"
 }
 
+_add_release_tier() {
+    local tier="$1" asset="rootfs-$1-${ARCH}.ext4"
+    printf 'new %s rootfs' "$tier" > "$FIXTURES/.build/$asset"
+    zstd -q "$FIXTURES/.build/$asset" -o "$FIXTURES/$asset.zst"
+    CHECKSUMS="${CHECKSUMS}"$'\n'"$(local_sha256 "$FIXTURES/$asset.zst")  $asset.zst"
+}
+
+_fresh_server_fixture() {
+    _update_fixture darwin
+    rm -rf "$RUNTIME_DIR" "$DATA_DIR/images" "$CONFIG_DIR/config.yaml" "$BHATTI_TEST_BIN_DEST"
+    unset BHATTI_TIER
+    detect_platform() { HOST_ARCH=arm64; }
+    resolve_latest_version() { :; }
+    fetch_checksums() { :; }
+    detect_install_type() { echo none; }
+    create_admin_user() { :; }
+    start_service() { printf '%s\n' "$DATA_DIR"/images/rootfs-* > "$SECURITY_TMP/at-start"; }
+}
+
+@test "fresh server install includes the configured tier and BHATTI_TIERS list before first start" {
+    _fresh_server_fixture
+    _add_release_tier docker
+    BHATTI_TIERS=minimal,docker
+    parse_flags --mode server --tier browser
+
+    run main
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    grep -qx "krucible_base_image: $DATA_DIR/images/rootfs-browser-arm64.ext4" "$CONFIG_DIR/config.yaml"
+    [ "$(cat "$DATA_DIR/images/rootfs-minimal-arm64.ext4")" = "new minimal rootfs" ]
+    [ "$(cat "$DATA_DIR/images/rootfs-browser-arm64.ext4")" = "new browser rootfs" ]
+    [ "$(cat "$DATA_DIR/images/rootfs-docker-arm64.ext4")" = "new docker rootfs" ]
+    grep -Fxq "$DATA_DIR/images/rootfs-minimal-arm64.ext4" "$SECURITY_TMP/at-start"
+    grep -Fxq "$DATA_DIR/images/rootfs-docker-arm64.ext4" "$SECURITY_TMP/at-start"
+    [ ! -e "$DATA_DIR/images/rootfs-computer-arm64.ext4" ]
+}
+
+@test "fresh server install with BHATTI_TIERS=all uses minimal by default without prompting" {
+    _fresh_server_fixture
+    _add_release_tier docker
+    _add_release_tier computer
+    BHATTI_TIERS=all
+    parse_flags --mode server
+
+    run main
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [[ "$output" != *"Rootfs tier:"* ]]
+    grep -qx "krucible_base_image: $DATA_DIR/images/rootfs-minimal-arm64.ext4" "$CONFIG_DIR/config.yaml"
+    for tier in minimal browser docker computer; do
+        [ "$(cat "$DATA_DIR/images/rootfs-${tier}-arm64.ext4")" = "new $tier rootfs" ]
+    done
+    [[ "$output" != *"Other tiers available:"* ]]
+}
+
 # Installed: v2.0.0 (a CLI that predates `admin migrate-images`, the immutable
 # base layout, minimal tier). Released: v2.0.1 with minimal and browser images.
 _update_fixture() {
@@ -1123,9 +1176,7 @@ _update_fixture() {
     (cd "$FIXTURES/.build" && COPYFILE_DISABLE=1 tar -cf - "$dir" | zstd -q -o "$FIXTURES/$dir.tar.zst")
     CHECKSUMS="$(local_sha256 "$FIXTURES/$dir.tar.zst")  $dir.tar.zst"
     for tier in minimal browser; do
-        printf 'new %s rootfs' "$tier" > "$FIXTURES/.build/rootfs-${tier}-${ARCH}.ext4"
-        zstd -q "$FIXTURES/.build/rootfs-${tier}-${ARCH}.ext4" -o "$FIXTURES/rootfs-${tier}-${ARCH}.ext4.zst"
-        CHECKSUMS="${CHECKSUMS}"$'\n'"$(local_sha256 "$FIXTURES/rootfs-${tier}-${ARCH}.ext4.zst")  rootfs-${tier}-${ARCH}.ext4.zst"
+        _add_release_tier "$tier"
     done
 
     export BHATTI_TEST_BIN_DEST BHATTI_TEST_DATA_DIR="$DATA_DIR" BHATTI_TEST_MIGRATE=ok

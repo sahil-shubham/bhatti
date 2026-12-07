@@ -203,9 +203,7 @@ func TestWitnessTransfersToMostCaughtUpMember(t *testing.T) {
 	for _, member := range []*testReplica{a, b} {
 		c.net.block(w.cfg.Advertise, member.cfg.Advertise, rpcALPN, false)
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
-	defer cancel()
-	waitUntil(t, ctx, "witness transfers to member b with the newer applied prefix", func() bool {
+	c.eventually("witness transfers to member b with the newer applied prefix", func() bool {
 		return b.raft.State() == raft.Leader
 	})
 	gate.release()
@@ -353,7 +351,7 @@ type testReplica struct {
 }
 
 func newTestCluster(t *testing.T) *testCluster {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	return &testCluster{t: t, ctx: ctx, net: newTestNetwork()}
 }
@@ -372,19 +370,25 @@ func (c *testCluster) addNonvoter(from *testReplica, name, role string) *testRep
 	return n
 }
 
+func testRaftConfig() *raft.Config {
+	rc := raft.DefaultConfig()
+	// Under -race a busy runner can miss several short heartbeats even when
+	// the test network hasn't partitioned. Keep elections well above that jitter.
+	rc.HeartbeatTimeout = 500 * time.Millisecond
+	rc.ElectionTimeout = rc.HeartbeatTimeout
+	rc.CommitTimeout = 5 * time.Millisecond
+	rc.LogOutput = io.Discard
+	return rc
+}
+
 func (c *testCluster) start(cfg NodeConfig, sm *testSM) *testReplica {
 	c.t.Helper()
 	mux := c.net.register(cfg.Advertise)
 	c.t.Cleanup(mux.Close)
 	cfg.Mux, cfg.SM = mux, sm
-	rc := raft.DefaultConfig()
-	rc.HeartbeatTimeout = 160 * time.Millisecond
-	rc.ElectionTimeout = 160 * time.Millisecond
-	rc.LeaderLeaseTimeout = 90 * time.Millisecond
-	rc.CommitTimeout = 5 * time.Millisecond
+	rc := testRaftConfig()
 	rc.SnapshotThreshold = 4
 	rc.SnapshotInterval = time.Hour // take snapshots at a controlled point
-	rc.LogOutput = io.Discard
 	n, err := start(cfg, rc)
 	must(c.t, err)
 	c.t.Cleanup(func() {

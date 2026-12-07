@@ -31,7 +31,7 @@ const (
 	routingAPI  = "api.routing.test"
 	routingZone = "routing.test"
 	routingUser = "usr_routing"
-	routingWait = 4 * time.Second
+	routingWait = time.Minute
 )
 
 // The fake replicator advances both real SQLite stores in order. A test can

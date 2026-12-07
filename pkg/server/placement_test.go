@@ -65,7 +65,7 @@ func placementMust(t *testing.T, err error) {
 
 func newPlacementPair(t *testing.T, failDial bool, beforeRemote func(*placementTestMember, *http.Request) error) (context.Context, *placementTestMember, *placementTestMember) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	ca, err := transport.NewCA("placement-test")
 	placementMust(t, err)

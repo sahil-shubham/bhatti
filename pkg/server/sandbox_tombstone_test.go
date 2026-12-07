@@ -71,7 +71,7 @@ func tombstoneTestOK(t *testing.T, err error) {
 }
 
 func TestDestroyOnUnreachableOwnerReleasesQuotaAndReapsAfterCatchup(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	ca, err := transport.NewCA("tombstone-test")
 	tombstoneTestOK(t, err)

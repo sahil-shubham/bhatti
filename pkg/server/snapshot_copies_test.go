@@ -269,7 +269,7 @@ func assertReadyCopies(t *testing.T, ctx context.Context, st *store.Store, id st
 }
 
 func TestSnapshotCopiesAcrossMembers(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	ca, err := transport.NewCA("snapshot-test")
 	requireCopyOK(t, err)

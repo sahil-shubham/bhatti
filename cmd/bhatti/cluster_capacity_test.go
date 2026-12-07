@@ -26,10 +26,10 @@ func TestClusterCapacityReload(t *testing.T) {
 		config      string
 		cpu, memory int
 	}{
-		{"# 5% of a large host is greater than 1 GiB\n", 24, 62259},
+		{"# 5% of a large host is greater than 1 GiB\n", 48, 62259},
 		{"admission: {vcpus: 12, memory_mb: 32768}\n", 12, 32768},
 		{"admission: {vcpus: 0, memory_mb: -1}\n", 12, 32768},
-		{"admission: {}\n", 24, 62259},
+		{"admission: {}\n", 48, 62259},
 	} {
 		next := path + ".next"
 		if err := os.WriteFile(next, []byte(tc.config), 0600); err != nil {

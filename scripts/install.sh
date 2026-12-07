@@ -16,8 +16,8 @@
 #
 # Environment variables (for CI / non-interactive use):
 #   BHATTI_MODE=cli|server     — skip install type prompt
-#   BHATTI_TIER=minimal|browser|docker|computer — skip tier prompt (server only)
-#   BHATTI_TIERS=all|tier1,tier2,...  — install additional tiers on update (server only)
+#   BHATTI_TIER=minimal|browser|docker|computer — default tier for a fresh server
+#   BHATTI_TIERS=all|tier1,tier2,...  — install additional tiers (server only)
 #   BHATTI_VERSION=v2.x.y      — install/update to this exact tag instead of
 #                                latest. Useful for validating an `-rc` prerelease
 #                                before promoting it (the `releases/latest` API call
@@ -1281,11 +1281,31 @@ stop_service() {
     fi
 }
 
+# Include the default tier even when the requested list omits it.
+resolve_install_tiers() {
+    local default_tier="$1" requested="${BHATTI_TIERS:-}" tiers="" tier
+    if [ "$requested" = "all" ]; then
+        echo "$ALL_KNOWN_TIERS"
+        return
+    fi
+    # shellcheck disable=SC2086
+    for tier in ${requested//,/ }; do
+        case " $tiers " in *" $tier "*) continue ;; esac
+        tiers="${tiers:+$tiers }$tier"
+    done
+    case " $tiers " in
+        *" $default_tier "*) echo "$tiers" ;;
+        *) echo "$default_tier${tiers:+ $tiers}" ;;
+    esac
+}
+
 # prompt_and_install_server — shared by the Linux and macOS fresh-install flows:
-# prompt for a tier (unless BHATTI_TIER is set), then do a self-host install
-# (handling the "all" tiers case). do_server_install is OS-aware.
+# prompt for the default tier only if no tier options were supplied.
 prompt_and_install_server() {
     local tier="${BHATTI_TIER:-}"
+    if [ -n "${BHATTI_TIERS:-}" ]; then
+        tier="${tier:-minimal}"
+    fi
     if [ -z "$tier" ]; then
         echo ""
         echo "  Rootfs tier:"
@@ -1306,10 +1326,7 @@ prompt_and_install_server() {
         esac
     fi
     if [ "$tier" = "all" ]; then
-        do_server_install "minimal"
-        for t in browser docker computer; do
-            install_rootfs "$t"
-        done
+        BHATTI_TIERS=all do_server_install "minimal"
     else
         do_server_install "$tier"
     fi
@@ -1374,6 +1391,8 @@ do_cli_install() {
 
 do_server_install() {
     local tier="${1:-minimal}"
+    local tiers_to_install t
+    tiers_to_install=$(resolve_install_tiers "$tier")
 
     [ "$(id -u)" -eq 0 ] || die "server installation requires root" \
                                 "Re-run with:" \
@@ -1415,7 +1434,9 @@ do_server_install() {
     install_bundle 1
     success "bhatti ${VERSION} + krucible runtime ($(step_elapsed))"
 
-    install_rootfs "$tier"
+    for t in $tiers_to_install; do
+        install_rootfs "$t"
+    done
     generate_config "$tier"
     create_admin_user
 
@@ -1435,6 +1456,9 @@ do_server_install() {
     echo "============================================"
     echo "  bhatti ${VERSION} installed (${elapsed}s)"
     echo "  tier: ${tier}"
+    if [ "$tiers_to_install" != "$tier" ]; then
+        echo "  installed tiers: ${tiers_to_install// /, }"
+    fi
     echo "  Local API: $DATA_DIR/api.sock (Unix socket; no TCP listener)"
     echo "  Socket group: bhatti; API requests still require a bearer token."
     if [ "${API_GROUP_USER_ADDED:-false}" = true ] && [ "$OS" = "linux" ]; then
@@ -1456,14 +1480,11 @@ do_server_install() {
         echo "     key is created at $DATA_DIR/age.key — back it up."
     fi
     echo ""
-    # Hint about other available tiers
-    local other_tiers=""
-    for t in minimal browser docker computer; do
-        [ "$t" = "$tier" ] && continue
-        other_tiers="${other_tiers:+$other_tiers, }$t"
-    done
+    local other_tiers
+    # shellcheck disable=SC2086
+    other_tiers=$(missing_rootfs_tiers $tiers_to_install)
     if [ -n "$other_tiers" ]; then
-        echo "  Other tiers available: ${other_tiers}"
+        echo "  Other tiers available: ${other_tiers// /, }"
         echo "  Install with: sudo bhatti update --tiers all"
     fi
     echo ""
@@ -1523,23 +1544,8 @@ do_server_update() {
     tier=$(detect_tier)
     current=$(installed_bhatti_version)
 
-    # Determine which tiers to install.
-    # Default: only the configured tier. BHATTI_TIERS overrides:
-    #   all            → every known tier
-    #   tier1,tier2    → specific list
-    local tiers_to_install="$tier"
-    if [ -n "${BHATTI_TIERS:-}" ]; then
-        if [ "${BHATTI_TIERS}" = "all" ]; then
-            tiers_to_install="$ALL_KNOWN_TIERS"
-        else
-            tiers_to_install=$(echo "$BHATTI_TIERS" | tr ',' ' ')
-        fi
-        # Always include the configured tier
-        case "$tiers_to_install" in
-            *"$tier"*) ;;
-            *) tiers_to_install="$tier $tiers_to_install" ;;
-        esac
-    fi
+    local tiers_to_install
+    tiers_to_install=$(resolve_install_tiers "$tier")
 
     # Check if everything is already up to date.
     # Non-rootfs components only get a -f existence check here; stage_rootfs()
@@ -1829,8 +1835,8 @@ usage() {
 Usage: install.sh [flags]
 
 Flags:
-  --tier <name>       Tier for fresh install (minimal, browser, docker, computer)
-  --tiers <list|all>  Additional tiers to install on update (comma-separated or "all")
+  --tier <name>       Default tier for fresh server install (minimal, browser, docker, computer)
+  --tiers <list|all>  Additional tiers to install (comma-separated or "all", server only)
   --mode <cli|server> Skip install type prompt
   --force             Skip major version upgrade confirmation
   --quiet             Suppress output (exit code only, for CI)

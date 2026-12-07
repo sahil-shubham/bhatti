@@ -1,16 +1,20 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sahil-shubham/bhatti/pkg"
 )
@@ -206,6 +210,46 @@ func TestCLIConfiguredRemoteURLNotRedirectedToSocket(t *testing.T) {
 	}
 	if unixSocketPath != "" || apiURL != "https://flag.example" {
 		t.Fatalf("flag override: socket=%q URL=%q", unixSocketPath, apiURL)
+	}
+}
+
+func TestCLIRemoteDialFallsBackFromBlackHole(t *testing.T) {
+	const blackHole = "192.0.2.1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d := newCLITCPDialer(30*time.Second, 30*time.Second)
+	d.lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP(blackHole)}, {IP: net.IPv4(127, 0, 0, 1)}}, nil
+	}
+	var triedBlackHole atomic.Bool
+	// Model dropped SYNs without depending on how the host routes TEST-NET.
+	d.dialer.ControlContext = func(ctx context.Context, _, addr string, _ syscall.RawConn) error {
+		if addr != net.JoinHostPort(blackHole, port) {
+			return nil
+		}
+		triedBlackHole.Store(true)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	tr := remoteHTTPTransport.Clone()
+	tr.Proxy = nil
+	tr.DialContext = d.dialContext
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 7 * time.Second}
+	resp, err := client.Get("http://bhatti.test:" + port)
+	if err != nil {
+		t.Fatalf("did not reach the healthy address within 7s: %v", err)
+	}
+	defer resp.Body.Close()
+	if !triedBlackHole.Load() || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("tried black-holed address=%t, response status=%s", triedBlackHole.Load(), resp.Status)
 	}
 }
 
