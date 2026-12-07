@@ -110,6 +110,14 @@ type routingMember struct {
 	pub        *httptest.Server
 	memberHTTP *http.Server
 	hops       atomic.Int64
+	apiHops    atomic.Int64
+}
+
+func (m *routingMember) record(build string, features map[string]int) store.Member {
+	return store.Member{
+		Name: m.name, Address: m.mux.Listener(transport.ALPNHTTP).Addr().String(), Role: "member",
+		Version: build, CommandVersions: m.st.MaxCommandVersions(), Features: features,
+	}
 }
 
 func newRoutingPair(t *testing.T, guest string, opts ...ServerOption) ([2]*routingMember, *routingReplication) {
@@ -161,14 +169,15 @@ func newRoutingPair(t *testing.T, guest string, opts ...ServerOption) ([2]*routi
 	}))
 	for _, member := range members {
 		ln := member.mux.Listener(transport.ALPNHTTP)
-		mustRouteTest(t, st.UpsertMember(t.Context(), store.Member{
-			Name: member.name, Address: ln.Addr().String(), Role: "member",
-		}))
+		mustRouteTest(t, st.UpsertMember(t.Context(), member.record("v2.8.5", nil)))
 		api := member.srv.MemberHandler()
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
 		memberHTTP := &http.Server{Protocols: protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			member.hops.Add(1)
+			if r.Header.Get(headerForwardAPI) == "1" {
+				member.apiHops.Add(1)
+			}
 			api.ServeHTTP(w, r)
 		})}
 		member.memberHTTP = memberHTTP
@@ -315,8 +324,95 @@ func TestClusterOwnerRoutingHTTPAndWebSockets(t *testing.T) {
 	}
 }
 
-// The on-box CLI talks to the unix socket with Host "unix". When the sandbox lives on another member, the owner must
-// serve the forwarded call as the API it already is, not route it by Host again (domain mode would answer 404).
+func TestClusterMixedVersionOperations(t *testing.T) {
+	m, _ := newRoutingPair(t, "")
+	ctx := t.Context()
+	mustRouteTest(t, m[0].st.UpsertMember(ctx, m[0].record("dev", MemberFeatures())))
+	for _, member := range m {
+		mustRouteTest(t, m[0].st.SetMemberCapacity(ctx, member.name, 8, 8192, 8, 8192))
+	}
+	secret := routingRequest(t, m[0].pub.URL, routingAPI, "POST", "/secrets", strings.NewReader(`{"name":"APP_TOKEN","value":"token"}`), nil)
+	if secret.status != http.StatusCreated {
+		t.Fatalf("set secret: %+v", secret)
+	}
+	for i, owner := range m {
+		t.Run(owner.name, func(t *testing.T) {
+			ingress := m[1-i]
+			name := "mixed-" + owner.name
+			mustRouteTest(t, owner.st.SetMemberCordoned(ctx, ingress.name, true))
+			create := routingRequest(t, ingress.pub.URL, routingAPI, "POST", "/sandboxes",
+				strings.NewReader(fmt.Sprintf(`{"name":%q,"net_policy":{"default":"public"}}`, name)), nil)
+			mustRouteTest(t, owner.st.SetMemberCordoned(ctx, ingress.name, false))
+			var sb store.Sandbox
+			if err := json.Unmarshal([]byte(create.body), &sb); create.status != http.StatusCreated || err != nil {
+				t.Fatalf("create through %s onto %s: %+v (%v)", ingress.name, owner.name, create, err)
+			}
+			stored, err := owner.st.GetSandbox(ctx, routingUser, sb.ID)
+			if err != nil || stored.Node != owner.name {
+				t.Fatalf("create through %s did not land on %s: %+v (%v)", ingress.name, owner.name, stored, err)
+			}
+			base := "/sandboxes/" + name
+			for _, op := range []struct{ method, path, body, want string }{
+				{"POST", base + "/exec", `{"cmd":["echo"]}`, owner.name + " ran this"},
+				{"PUT", base + "/files?path=%2Fdata", "mixed-version file\x00", ""},
+				{"GET", base + "/files?path=%2Fdata", "", "mixed-version file\x00"},
+			} {
+				via := routingRequest(t, ingress.pub.URL, routingAPI, op.method, op.path, strings.NewReader(op.body), nil)
+				localPath := op.path
+				if op.method == http.MethodPut {
+					localPath += "-direct" // this write must not repair the forwarded write
+				}
+				local := routingRequest(t, owner.pub.URL, routingAPI, op.method, localPath, strings.NewReader(op.body), nil)
+				if local.status != http.StatusOK || via.status != local.status || via.body != local.body || !strings.Contains(via.body, op.want) {
+					t.Fatalf("%s %s: forwarded %+v; direct %+v", op.method, op.path, via, local)
+				}
+			}
+			mustRouteTest(t, owner.st.SetShellToken(ctx, sb.ID, sha256Hex("mixed-shell-token")))
+			shell := func(member *routingMember) [2]string {
+				ws := routingWS(t, member, routingAPI, "/_shell/"+sb.ID+"/ws", false)
+				defer ws.Close()
+				mustRouteTest(t, ws.WriteJSON(map[string]string{"type": "auth", "token": "mixed-shell-token"}))
+				var frames [2]string
+				for j := range frames {
+					_, frame, err := ws.ReadMessage()
+					mustRouteTest(t, err)
+					frames[j] = string(frame)
+				}
+				return frames
+			}
+			direct, via := shell(owner), shell(ingress)
+			if via != direct || !strings.Contains(via[0], `"type":"connected"`) || !strings.Contains(via[1], "$") {
+				t.Fatalf("shell frames: forwarded %q; direct %q", via, direct)
+			}
+			grant := routingRequest(t, ingress.pub.URL, routingAPI, "POST", "/secrets/APP_TOKEN/grants",
+				strings.NewReader(fmt.Sprintf(`{"sandbox":%q,"hosts":["api.example.com"]}`, name)), nil)
+			var g grantJSON
+			if err := json.Unmarshal([]byte(grant.body), &g); grant.status != http.StatusCreated || err != nil || g.ID == "" || g.SandboxID != sb.ID {
+				t.Fatalf("grant through %s onto %s: %+v (%v)", ingress.name, owner.name, grant, err)
+			}
+		})
+	}
+	for _, path := range []string{"/sandboxes", "/secrets/grants"} {
+		first := routingRequest(t, m[0].pub.URL, routingAPI, "GET", path, nil, nil)
+		second := routingRequest(t, m[1].pub.URL, routingAPI, "GET", path, nil, nil)
+		if first.status != http.StatusOK || first.status != second.status || first.body != second.body {
+			t.Fatalf("%s: first %+v; second %+v", path, first, second)
+		}
+		if path == "/sandboxes" && strings.Count(first.body, `"thermal":"hot"`) != len(m) {
+			t.Fatalf("list through mixed versions did not include both thermal states: %s", first.body)
+		}
+		if path == "/secrets/grants" {
+			var grants []grantJSON
+			mustRouteTest(t, json.Unmarshal([]byte(first.body), &grants))
+			if len(grants) != len(m) {
+				t.Fatalf("want one routed grant per owner, got %s", first.body)
+			}
+		}
+	}
+}
+
+// A legacy owner still routes by Host on its mTLS listener. The unix ingress
+// must supply a Host the owner accepts instead of requiring the new header.
 func TestClusterUnixSocketIngressForwardsAPI(t *testing.T) {
 	m, _ := newRoutingPair(t, "")
 	sb := routingSandbox(t, m[1], m[1], "sandbox-unix", "unix-owned")
@@ -334,16 +430,32 @@ func TestClusterUnixSocketIngressForwardsAPI(t *testing.T) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 		},
 	}}
-	req, err := http.NewRequestWithContext(t.Context(), "POST", "http://unix/sandboxes/"+sb.Name+"/exec", strings.NewReader(`{"cmd":["echo"]}`))
-	mustRouteTest(t, err)
-	req.Header.Set("Authorization", "Bearer "+testAPIKey)
-	resp, err := client.Do(req)
-	mustRouteTest(t, err)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	mustRouteTest(t, err)
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "second ran this") {
-		t.Fatalf("exec through the first member's unix socket: %d %s", resp.StatusCode, body)
+	t.Cleanup(client.CloseIdleConnections)
+	for _, tc := range []struct {
+		build    string
+		features map[string]int
+		apiHops  int64
+	}{
+		{build: "v2.8.1"},
+		{build: "v2.8.5", features: map[string]int{}},
+		{build: "dev", features: MemberFeatures(), apiHops: 1},
+	} {
+		mustRouteTest(t, m[0].st.UpsertMember(t.Context(), m[1].record(tc.build, tc.features)))
+		before := m[1].apiHops.Load()
+		req, err := http.NewRequestWithContext(t.Context(), "POST", "http://unix/sandboxes/"+sb.Name+"/exec", strings.NewReader(`{"cmd":["echo"]}`))
+		mustRouteTest(t, err)
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		resp, err := client.Do(req)
+		mustRouteTest(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		mustRouteTest(t, err)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "second ran this") {
+			t.Fatalf("exec through the first member's unix socket to %s: %d %s", tc.build, resp.StatusCode, body)
+		}
+		if got := m[1].apiHops.Load() - before; got != tc.apiHops {
+			t.Errorf("%s with features %v received %d API markers, want %d", tc.build, tc.features, got, tc.apiHops)
+		}
 	}
 }
 
@@ -532,6 +644,14 @@ func TestClusterSandboxListThermal(t *testing.T) {
 		}
 	}
 
+	mustRouteTest(t, m[0].st.UpsertMember(t.Context(), m[1].record("v2.8.5", map[string]int{})))
+	before := m[1].hops.Load()
+	list(m[0], local, state{warm.ID, "running", ""}, state{other.ID, "running", ""})
+	if got := m[1].hops.Load() - before; got != 0 {
+		t.Errorf("list made %d thermal requests to a member that does not advertise thermal.query", got)
+	}
+	mustRouteTest(t, m[0].st.UpsertMember(t.Context(), m[1].record("v2.8.5", nil)))
+
 	median := func(want ...state) time.Duration {
 		var elapsed [9]time.Duration
 		for i := range elapsed {
@@ -542,7 +662,7 @@ func TestClusterSandboxListThermal(t *testing.T) {
 	}
 	available := median(live...)
 	mustRouteTest(t, m[0].st.SetMemberDown(t.Context(), m[1].name, true))
-	before := m[1].hops.Load()
+	before = m[1].hops.Load()
 	noRPC := median(local, state{warm.ID, "unknown", ""}, state{other.ID, "unknown", ""})
 	if got := m[1].hops.Load() - before; got != 0 {
 		t.Errorf("list made %d requests to a member marked down", got)

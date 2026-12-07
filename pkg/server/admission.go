@@ -62,6 +62,18 @@ func (p *placementRequest) owner(node string) string {
 	return node
 }
 
+func (p *placementRequest) supportsIngressReservation(nodes []string) bool {
+	// Raft may choose any candidate, even one that looked full at ingress.
+	// Let the owner reserve if the choice could land on a legacy target,
+	// rather than excluding that target and biasing placement by version.
+	for _, m := range p.members {
+		if m.Name != p.self && !m.SupportsFeature(store.FeaturePlaceReservation, 1) && slices.Contains(nodes, m.Name) {
+			return false
+		}
+	}
+	return true
+}
+
 // withPlacement lets the normal limiter run in single-member mode and spend
 // the placed route's budget only on the member that actually handles it.
 func (s *Server) withPlacement(w http.ResponseWriter, r *http.Request) (*http.Request, bool, bool) {
@@ -189,7 +201,7 @@ func (s *Server) placeSandbox(w http.ResponseWriter, r *http.Request, sb *store.
 			}
 			return allowLocal()
 		}
-		for p.target == "" && len(nodes) > 0 {
+		for p.target == "" && len(nodes) > 0 && p.supportsIngressReservation(nodes) {
 			var chosen string
 			var supported bool
 			_, err := s.waitForReservation(ctx, func(ctx context.Context) error {
@@ -372,6 +384,9 @@ func writeCapacityUnavailable(w http.ResponseWriter) {
 // A committed placement can only be retried after a proven dial failure. The
 // legacy path can also proceed after the target explicitly refuses to reserve.
 func (s *Server) forwardPlacement(w http.ResponseWriter, r *http.Request, body []byte, node, reservationID string) bool {
+	p := placementFrom(r.Context())
+	i := slices.IndexFunc(p.members, func(m store.Member) bool { return m.Name == node })
+	tagged := i >= 0 && p.members[i].SupportsFeature(store.FeatureForwardAPI, 1)
 	out := r.Clone(r.Context())
 	out.Header.Set(headerPlace, node)
 	out.Body = io.NopCloser(bytes.NewReader(body))
@@ -379,10 +394,10 @@ func (s *Server) forwardPlacement(w http.ResponseWriter, r *http.Request, body [
 	out.ContentLength = int64(len(body))
 	if reservationID != "" {
 		out.Header.Set(headerReservation, reservationID)
-		return s.forwarder.ForwardTo(w, out, node) == nil
+		return s.forwardAPI(w, out, node, tagged) == nil
 	}
 	reply := placementReply{dst: w, headers: make(http.Header)}
-	if err := s.forwarder.ForwardTo(&reply, out, node); err != nil {
+	if err := s.forwardAPI(&reply, out, node, tagged); err != nil {
 		return false
 	}
 	if reply.status == http.StatusServiceUnavailable {

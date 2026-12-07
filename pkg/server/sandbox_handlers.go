@@ -98,7 +98,7 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	self := ""
-	var available map[string]bool
+	var peers map[string]bool // available members, with or without the thermal RPC
 	if s.forwarder != nil {
 		self = s.forwarder.Self()
 		if slices.ContainsFunc(list, func(sb store.Sandbox) bool { return sb.Node != "" && sb.Node != self }) {
@@ -107,9 +107,11 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 				errRespInternal(w, r, "list sandbox members failed", err)
 				return
 			}
-			available = make(map[string]bool, len(members))
+			peers = make(map[string]bool, len(members))
 			for _, m := range members {
-				available[m.Name] = m.Role == "member" && !m.Down
+				if m.Role == "member" && !m.Down {
+					peers[m.Name] = m.SupportsFeature(store.FeatureThermalQuery, 1)
+				}
 			}
 		}
 	}
@@ -137,17 +139,22 @@ func (s *Server) handleSandboxList(w http.ResponseWriter, r *http.Request) {
 	enriched := make([]enrichedSandbox, len(list))
 	for i, sb := range list {
 		foreign := self != "" && sb.Node != "" && sb.Node != self
-		if foreign && !available[sb.Node] {
-			sb.Status = "unknown"
+		var queryThermal bool
+		if foreign {
+			var available bool
+			queryThermal, available = peers[sb.Node]
+			if !available {
+				sb.Status = "unknown"
+			}
 		}
 		enriched[i] = enrichedSandbox{Sandbox: sb}
 		if sb.Status == "running" {
-			if foreign {
+			if queryThermal {
 				if foreignRows == nil {
 					foreignRows = make(map[string][]int)
 				}
 				foreignRows[sb.Node] = append(foreignRows[sb.Node], i)
-			} else if hasThermal {
+			} else if !foreign && hasThermal {
 				enriched[i].Thermal = te.ThermalState(sb.EngineID)
 			}
 		}

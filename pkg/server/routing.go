@@ -21,10 +21,9 @@ const (
 )
 
 const (
-	forwardSchemeKey      contextKey = "forward_scheme"
-	pathProxyKey          contextKey = "path_proxy"
-	routedResourceKey     contextKey = "routed_resource"
-	publicProxyForwardKey contextKey = "public_proxy_forward"
+	forwardSchemeKey  contextKey = "forward_scheme"
+	pathProxyKey      contextKey = "path_proxy"
+	routedResourceKey contextKey = "routed_resource"
 )
 
 // MemberHandler is served only on the mTLS mux listener. Don't infer trust
@@ -273,7 +272,7 @@ func (s *Server) routeToOwner(next http.Handler) http.Handler {
 				return
 			}
 
-			_, down, err := s.store.MemberEndpoint(r.Context(), node)
+			tagged, down, err := s.store.ServingMemberSupports(r.Context(), node, store.FeatureForwardAPI, 1)
 			if err != nil && !errors.Is(err, store.ErrNotFound) && kind != webShellRoute {
 				writeNodeUnavailable(w, node)
 				return
@@ -288,7 +287,7 @@ func (s *Server) routeToOwner(next http.Handler) http.Handler {
 				r.Header.Set(headerGrantSandbox, url.PathEscape(ref))
 			}
 			rw := newMemberResponseWriter(w, attempt == 0 || kind == webShellRoute)
-			if err := s.forwarder.ForwardTo(rw, r, node); err != nil {
+			if err := s.forwardAPI(rw, r, node, tagged); err != nil {
 				slog.Debug("cluster.forward_dial_failed", "node", node, "error", err)
 				s.ownerUnavailable(w, r, next, resource, false)
 				return

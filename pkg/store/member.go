@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -15,6 +16,7 @@ type Member struct {
 	Role            string         `json:"role"`
 	Version         string         `json:"version"`
 	CommandVersions map[string]int `json:"command_versions"`
+	Features        map[string]int `json:"-"` // nil means a legacy record, not an empty advertisement
 	Cordoned        bool           `json:"cordoned"`
 	JoinedAt        time.Time      `json:"joined_at"`
 	SchemaVersion   int            `json:"schema_version"` // highest schema supported by the member's build
@@ -26,6 +28,65 @@ type Member struct {
 	DownSince       time.Time      `json:"down_since,omitzero"`
 }
 
+const (
+	FeatureForwardAPI       = "forward.api"
+	FeaturePlaceReservation = "place.reservation"
+	FeatureThermalQuery     = "thermal.query"
+)
+
+// Keep the no-advertisement baseline frozen at v2.8.5. In particular, a
+// future feature must not become enabled merely by updating the ingress.
+var v285MemberFeatures = map[string]int{
+	FeatureForwardAPI:       1,
+	FeaturePlaceReservation: 1,
+	FeatureThermalQuery:     1,
+}
+
+func (m Member) SupportsFeature(feature string, version int) bool {
+	return supportsMemberFeature(m.Version, feature, version, m.Features != nil, m.Features[feature])
+}
+
+func supportsMemberFeature(build, feature string, required int, advertised bool, have int) bool {
+	if !advertised {
+		// Only infer support from releases whose member protocol is known.
+		switch build {
+		case "v2.8.5":
+		case "v2.8.4":
+			if feature == FeaturePlaceReservation {
+				return false
+			}
+		case "v2.8.2", "v2.8.3":
+			if feature != FeatureForwardAPI {
+				return false
+			}
+		default:
+			return false
+		}
+		have = v285MemberFeatures[feature]
+	}
+	return have >= required
+}
+
+const memberFeaturePrefix = "feature/"
+
+func splitMemberFeatures(versions map[string]int) map[string]int {
+	var features map[string]int
+	for key, version := range versions {
+		name, ok := strings.CutPrefix(key, memberFeaturePrefix)
+		if !ok {
+			continue
+		}
+		if features == nil {
+			features = make(map[string]int)
+		}
+		if name != "" {
+			features[name] = -version
+		}
+		delete(versions, key)
+	}
+	return features
+}
+
 type memberArgs struct {
 	Name, Address, Role, Version string
 	CommandVersions              map[string]int
@@ -35,9 +96,24 @@ type memberArgs struct {
 }
 
 func newMemberArgs(m Member) memberArgs {
+	versions := m.CommandVersions
+	if m.Features != nil {
+		// Old replicas must apply and snapshot the exact same member row.
+		// Use the existing integer map on the wire: legacy gates and joins
+		// cannot mistake namespaced, nonpositive values for required command
+		// versions (a missing command maps to zero).
+		versions = make(map[string]int, len(m.CommandVersions)+len(m.Features)+1)
+		for typ, version := range m.CommandVersions {
+			versions[typ] = version
+		}
+		versions[memberFeaturePrefix] = 0 // distinguishes an empty advertisement from none
+		for feature, version := range m.Features {
+			versions[memberFeaturePrefix+feature] = -version
+		}
+	}
 	return memberArgs{
 		Name: m.Name, Address: m.Address, Role: m.Role, Version: m.Version,
-		CommandVersions: m.CommandVersions, Cordoned: m.Cordoned, JoinedAt: m.JoinedAt.UTC(), SchemaVersion: m.SchemaVersion,
+		CommandVersions: versions, Cordoned: m.Cordoned, JoinedAt: m.JoinedAt.UTC(), SchemaVersion: m.SchemaVersion,
 	}
 }
 
@@ -187,9 +263,37 @@ func (s *Store) ListMembers(ctx context.Context) ([]Member, error) {
 		if err := json.Unmarshal(versions, &m.CommandVersions); err != nil {
 			return nil, fmt.Errorf("store: read member %q command versions: %w", m.Name, err)
 		}
+		m.Features = splitMemberFeatures(m.CommandVersions)
 		members = append(members, m)
 	}
 	return members, rows.Err()
+}
+
+// ServingMemberSupports checks a point lookup without decoding the full command
+// registry on every forwarded API call. Down is returned from the same row.
+func (s *Store) ServingMemberSupports(ctx context.Context, node, feature string, version int) (supported, down bool, err error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	db, err := schemaVersion(ctx, s.db, len(migrations))
+	if err != nil {
+		return false, false, err
+	}
+	downColumn := "0"
+	if db >= placementSchemaVersion {
+		downColumn = "down"
+	}
+	var build string
+	var encoded sql.NullInt64
+	// The marker is zero, so MIN returns the encoded feature version if
+	// present, zero if explicitly absent, and NULL for a legacy row.
+	err = s.db.QueryRowContext(ctx, `SELECT version, `+downColumn+`,
+		(SELECT MIN(value) FROM json_each(command_versions) WHERE key IN (?, ?))
+		FROM members WHERE name = ? AND role = 'member'`, memberFeaturePrefix, memberFeaturePrefix+feature, node).
+		Scan(&build, &down, &encoded)
+	if err != nil {
+		return false, false, noRows(err, "member %q not found", node)
+	}
+	return supportsMemberFeature(build, feature, version, encoded.Valid, -int(encoded.Int64)), down, nil
 }
 
 type createJoinTokenArgs struct {

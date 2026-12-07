@@ -15,6 +15,8 @@ import (
 	"net/http/httputil"
 	"sync/atomic"
 	"time"
+
+	"github.com/sahil-shubham/bhatti/pkg/store"
 )
 
 const (
@@ -31,6 +33,30 @@ const (
 )
 
 const memberThermalPath = "/_cluster/thermal"
+
+// MemberFeatures is the member HTTP protocol this binary serves. Gate each
+// new wire behavior with SupportsFeature at the sender before advertising it.
+func MemberFeatures() map[string]int {
+	return map[string]int{
+		store.FeatureForwardAPI:       1,
+		store.FeaturePlaceReservation: 1,
+		store.FeatureThermalQuery:     1,
+	}
+}
+
+func (s *Server) forwardAPI(w http.ResponseWriter, r *http.Request, node string, tagged bool) error {
+	if tagged {
+		r.Header.Set(headerForwardAPI, "1")
+		defer r.Header.Del(headerForwardAPI)
+	} else if viaUnixSocket(r) && !s.isAPIHost(stripPort(r.Host)) {
+		// Legacy owners route by Host over mTLS. The unix socket accepted
+		// this as API traffic even though its Host is not an API name.
+		out := *r
+		out.Host = "localhost"
+		r = &out
+	}
+	return s.forwarder.ForwardTo(w, r, node)
+}
 
 // Forwarder sends requests to other members.
 type Forwarder interface {
@@ -148,7 +174,7 @@ func (f *memberForwarder) ForwardTo(w http.ResponseWriter, r *http.Request, node
 			if p.In.Context().Value(pathProxyKey) != nil {
 				out.Header.Set(headerProxyPath, "1")
 			}
-			if p.In.Context().Value(publicProxyForwardKey) == nil {
+			if p.In.Header.Get(headerForwardAPI) == "1" {
 				out.Header.Set(headerForwardAPI, "1")
 			}
 			if out.Body != nil {

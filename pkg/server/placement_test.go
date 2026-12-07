@@ -91,7 +91,7 @@ func newPlacementPair(t *testing.T, failDial bool, beforeRemote func(*placementT
 	a, b := newMember("alpha"), newMember("bravo")
 	for i, m := range []*placementTestMember{a, b} {
 		placementMust(t, a.store.EnrollMember(ctx, store.Member{Name: m.name, Role: "member", Address: m.addr,
-			JoinedAt: time.Date(2026, 1, 1, i, 0, 0, 0, time.UTC)}))
+			Version: "v2.8.5", JoinedAt: time.Date(2026, 1, 1, i, 0, 0, 0, time.UTC)}))
 		placementMust(t, a.store.SetMemberCapacity(ctx, m.name, 12, 16384, 12, 8192+1024*i))
 	}
 	placementMust(t, a.store.CreateUser(ctx, store.User{
@@ -404,29 +404,53 @@ func TestClusterPlacementReservationHeaderTrust(t *testing.T) {
 
 func TestClusterPlacementForwardedGeneratedNameUsesReservation(t *testing.T) {
 	t.Parallel()
-	reservationIDs := make(chan string, 1)
-	ctx, a, b := newPlacementPair(t, false, func(_ *placementTestMember, r *http.Request) error {
-		reservationIDs <- r.Header.Get(headerReservation)
-		return nil
-	})
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/sandboxes", strings.NewReader(`{}`))
-	req.Header.Set("Authorization", "Bearer "+testAPIKey)
-	req.Header.Set("Connection", headerReservation) // ingress metadata must survive hop-by-hop header removal
-	resp := httptest.NewRecorder()
-	a.srv.ServeHTTP(resp, req)
-	var created createdSandbox
-	if err := json.Unmarshal(resp.Body.Bytes(), &created); resp.Code != http.StatusCreated || err != nil {
-		t.Fatalf("anonymous forwarded create: %d %s, %v", resp.Code, resp.Body, err)
+	for _, tc := range []struct {
+		name     string
+		features map[string]int
+		reserved bool
+	}{
+		{"v2.8.5 baseline", nil, true},
+		{"explicit support", MemberFeatures(), true},
+		{"explicitly unsupported", map[string]int{store.FeatureForwardAPI: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reservationIDs := make(chan string, 1)
+			ctx, a, b := newPlacementPair(t, false, func(_ *placementTestMember, r *http.Request) error {
+				reservationIDs <- r.Header.Get(headerReservation)
+				return nil
+			})
+			members, err := a.store.ListMembers(ctx)
+			placementMust(t, err)
+			for _, m := range members {
+				if m.Name == b.name {
+					m.Features = tc.features
+					placementMust(t, a.store.UpsertMember(ctx, m))
+				}
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/sandboxes", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+testAPIKey)
+			req.Header.Set("Connection", headerReservation) // ingress metadata must survive hop-by-hop header removal
+			resp := httptest.NewRecorder()
+			a.srv.ServeHTTP(resp, req)
+			var created createdSandbox
+			if err := json.Unmarshal(resp.Body.Bytes(), &created); resp.Code != http.StatusCreated || err != nil {
+				t.Fatalf("anonymous forwarded create: %d %s, %v", resp.Code, resp.Body, err)
+			}
+			select {
+			case id := <-reservationIDs:
+				if (id != "") != tc.reserved || (id != "" && created.ID != id) {
+					t.Fatalf("forwarded reservation %q (expected reservation: %t), created %+v", id, tc.reserved, created.Sandbox)
+				}
+			default:
+				t.Fatal("anonymous create did not reach the chosen peer")
+			}
+			assertPlacementOwner(t, ctx, a, created.Name, b.name)
+			if count, err := a.store.CountUserSandboxes(ctx, "owner"); err != nil || count != 1 {
+				t.Fatalf("create left %d sandboxes or reservations, err = %v; want just the created sandbox", count, err)
+			}
+		})
 	}
-	select {
-	case id := <-reservationIDs:
-		if id == "" || created.ID != id {
-			t.Fatalf("forwarded reservation %q, created %+v", id, created.Sandbox)
-		}
-	default:
-		t.Fatal("anonymous create did not reach the chosen peer")
-	}
-	assertPlacementOwner(t, ctx, a, created.Name, b.name)
 }
 
 func TestClusterPlacementCreateAndResourceConstraints(t *testing.T) {

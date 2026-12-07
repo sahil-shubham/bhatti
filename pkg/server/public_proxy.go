@@ -377,8 +377,7 @@ func (h *PublicProxyHandler) routeAlias(w http.ResponseWriter, r *http.Request, 
 			return resolvedRoute{}, false, false
 		}
 		rw := newMemberResponseWriter(w, attempt == 0)
-		// Alias traffic is routed by Host at the owner as well; only API forwards skip that.
-		if err := forwarder.ForwardTo(rw, r.WithContext(context.WithValue(r.Context(), publicProxyForwardKey, true)), node); err != nil {
+		if err := forwarder.ForwardTo(rw, r, node); err != nil {
 			slog.Debug("cluster.forward_dial_failed", "node", node, "error", err)
 			writeNodeUnavailable(w, node)
 			return resolvedRoute{}, false, false

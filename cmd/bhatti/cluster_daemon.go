@@ -250,6 +250,7 @@ func (s *clusterStack) runStoreMaintenance(ctx context.Context, st *store.Store,
 	advertised := false
 	var capacity capacityAdvertiser
 	if id.Role == "member" {
+		self.Features = server.MemberFeatures()
 		capacity = newCapacityAdvertiser(cfg)
 	}
 	var nextExpiry time.Time
@@ -386,6 +387,7 @@ func (a *localClusterAdmin) Init(ctx context.Context, cfg pkg.ClusterConfig) err
 	if err := a.st.UpsertMember(ctx, store.Member{
 		Name: a.name, Address: cfg.Advertise, Role: cfg.Role, Version: version,
 		CommandVersions: a.st.MaxCommandVersions(), SchemaVersion: a.st.SchemaVersion(), JoinedAt: time.Now().UTC(),
+		Features: server.MemberFeatures(),
 	}); err != nil {
 		return err
 	}

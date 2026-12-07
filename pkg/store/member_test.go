@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"maps"
 	"path/filepath"
@@ -70,6 +71,70 @@ func TestMemberEnrollmentAndRefresh(t *testing.T) {
 	if members, err := s.ListMembers(ctx); err != nil || len(members) != 0 {
 		t.Fatalf("removed member remains visible: %+v, %v", members, err)
 	}
+}
+
+func TestMemberFeaturesDuringRollingUpgrade(t *testing.T) {
+	s := testReplicatedStore(t)
+	ctx := t.Context()
+	m := Member{
+		Name: "first", Address: "127.0.0.1:7443", Role: "member",
+		Version: "v2.8.5", CommandVersions: s.MaxCommandVersions(),
+	}
+	if err := s.EnrollMember(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	check := func(feature string, version int, want bool) {
+		t.Helper()
+		members, err := s.ListMembers(ctx)
+		if err != nil || len(members) != 1 {
+			t.Fatalf("members = %v, %v", members, err)
+		}
+		got, down, err := s.ServingMemberSupports(ctx, m.Name, feature, version)
+		if listed := members[0].SupportsFeature(feature, version); err != nil || down || got != want || listed != want {
+			t.Fatalf("%s v%d supported = %t (listed %t), down = %t, error = %v; want supported = %t",
+				feature, version, got, listed, down, err, want)
+		}
+		if !maps.Equal(m.CommandVersions, members[0].CommandVersions) {
+			t.Fatalf("feature advertisement changed command support: %v", members[0].CommandVersions)
+		}
+	}
+	refresh := func(features map[string]int) {
+		t.Helper()
+		m.Features = features
+		if err := s.UpsertMember(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, feature := range []string{FeatureForwardAPI, FeaturePlaceReservation, FeatureThermalQuery} {
+		check(feature, 1, true)
+		check(feature, 2, false)
+	}
+	check("future.rpc", 1, false)
+	refresh(map[string]int{})
+	check(FeatureForwardAPI, 1, false)
+	refresh(map[string]int{FeatureForwardAPI: 2, "future.rpc": 1})
+	check(FeatureForwardAPI, 2, true)
+	check(FeatureThermalQuery, 1, false)
+	check("future.rpc", 1, true)
+
+	// An old leader decodes the column as command versions alone. Exercise
+	// its join predicate with a build that knows none of the feature keys.
+	var raw []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT command_versions FROM members WHERE name = ?`, m.Name).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var legacyVersions map[string]int
+	if err := json.Unmarshal(raw, &legacyVersions); err != nil {
+		t.Fatal(err)
+	}
+	for typ, v := range legacyVersions {
+		if m.CommandVersions[typ] < v {
+			t.Fatalf("v2.8.5 would reject a join requiring %s v%d", typ, v)
+		}
+	}
+	refresh(nil)
+	check(FeatureForwardAPI, 1, true)
+	check("future.rpc", 1, false)
 }
 
 func TestConsumeJoinTokenOnlyOneWinner(t *testing.T) {

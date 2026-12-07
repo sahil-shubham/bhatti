@@ -186,8 +186,12 @@ func (s *Server) forwardSnapshotExport(w http.ResponseWriter, r *http.Request, s
 		}
 		retryOwner := false
 		for _, node := range nodes {
+			tagged, down, err := s.store.ServingMemberSupports(ctx, node, store.FeatureForwardAPI, 1)
+			if err != nil || down {
+				continue
+			}
 			rw := newMemberResponseWriter(w, retry)
-			if err := s.forwarder.ForwardTo(rw, r, node); err != nil {
+			if err := s.forwardAPI(rw, r, node, tagged); err != nil {
 				continue
 			}
 			if !rw.misdirected {
