@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,11 +15,16 @@ import (
 	"github.com/sahil-shubham/bhatti/pkg/store"
 )
 
+type publicProxyTestServer struct {
+	*httptest.Server
+	requests sync.WaitGroup
+}
+
 // setupPublicProxy creates a server with a properly wired PublicProxyHandler
 // (path-based mode), matching production wiring in main.go.
 // Returns the server, engine, and a test HTTP server that routes through
 // the public proxy (unauthenticated, like the real listener).
-func setupPublicProxy(t *testing.T) (*Server, *mockEngine, *httptest.Server) {
+func setupPublicProxy(t *testing.T) (*Server, *mockEngine, *publicProxyTestServer) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.New(t.Context(), filepath.Join(dir, "test.db"))
@@ -41,8 +48,13 @@ func setupPublicProxy(t *testing.T) (*Server, *mockEngine, *httptest.Server) {
 	)
 	srv.SetPublicProxy(pub)
 
-	ts := httptest.NewServer(http.HandlerFunc(pub.ServeHTTPPathBased))
-	t.Cleanup(func() { srv.Close(); ts.Close(); st.Close() })
+	ts := &publicProxyTestServer{}
+	ts.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ts.requests.Add(1)
+		defer ts.requests.Done()
+		pub.ServeHTTPPathBased(w, r)
+	}))
+	t.Cleanup(func() { ts.Close(); srv.Close(); st.Close() })
 	return srv, eng, ts
 }
 
@@ -76,21 +88,26 @@ func publishSandbox(t *testing.T, srv *Server, eng *mockEngine, name, alias stri
 	return sb, info.EngineID
 }
 
-// hitPublicProxy fires an HTTP GET through the public proxy and returns
-// immediately without waiting for the response body. The side effects we
-// test (ensureHot, touchActivity) fire before the tunnel proxy, so a short
-// timeout is fine — the mock tunnel will block but we don't care about
-// the response.
-func hitPublicProxy(t *testing.T, ts *httptest.Server, alias string) {
+// Receiving a response (or timing out) doesn't establish that the proxy
+// handler finished. In particular, a thermal test mustn't backdate activity
+// while a cold wake can still record it.
+func hitPublicProxy(t *testing.T, ts *publicProxyTestServer, alias string) {
 	t.Helper()
-	client := &http.Client{Timeout: 100 * time.Millisecond}
-	resp, err := client.Get(ts.URL + "/" + alias + "/")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/"+alias+"/", nil)
 	if err != nil {
-		// Expected: mock tunnel blocks → client timeout. Side effects
-		// already fired before the tunnel proxy started.
-		return
+		t.Fatal(err)
 	}
-	resp.Body.Close()
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", alias, err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("reading response for %s: %v", alias, err)
+	}
+	ts.requests.Wait()
 }
 
 // ==========================================================================
@@ -137,14 +154,15 @@ func TestPublicProxyHTTPTouchesActivity(t *testing.T) {
 	// Clear any existing activity
 	srv.lastActivity.Delete(eid)
 
+	started := time.Now()
 	hitPublicProxy(t, ts, "act-http")
 
 	val, ok := srv.lastActivity.Load(eid)
 	if !ok {
 		t.Fatal("lastActivity not set after public proxy HTTP request")
 	}
-	if elapsed := time.Since(val.(time.Time)); elapsed > 5*time.Second {
-		t.Fatalf("lastActivity should be recent, was %v ago", elapsed)
+	if touched := val.(time.Time); touched.Before(started) {
+		t.Fatalf("lastActivity %s predates request at %s", touched, started)
 	}
 }
 
@@ -155,10 +173,7 @@ func TestPublicProxyThermalCycleRespectsHTTPTraffic(t *testing.T) {
 	srv, eng, ts := setupPublicProxy(t)
 	_, eid := publishSandbox(t, srv, eng, "thermal-http", "therm-http", 8080)
 
-	// WarmTimeout must be longer than the mock tunnel round-trip (~100ms)
-	// so that lastActivity set by onActivity is still fresh when the
-	// thermal cycle runs. In production, HTTP requests complete in <10ms.
-	cfg := ThermalConfig{WarmTimeout: 500 * time.Millisecond, ColdTimeout: time.Hour}
+	cfg := ThermalConfig{WarmTimeout: time.Minute, ColdTimeout: time.Hour}
 
 	// Agent reports idle — without activity tracking, thermal manager
 	// would pause this sandbox.
@@ -171,19 +186,13 @@ func TestPublicProxyThermalCycleRespectsHTTPTraffic(t *testing.T) {
 
 	te := srv.engine.(ThermalEngine)
 
-	// Simulate continuous HTTP traffic interleaved with thermal cycles.
-	// Each hitPublicProxy sets lastActivity via onActivity before the
-	// mock tunnel blocks. The thermal cycle should see fresh activity.
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
+		srv.lastActivity.Store(eid, time.Now().Add(-time.Hour))
 		hitPublicProxy(t, ts, "therm-http")
 		srv.runThermalCycle(te, cfg)
-	}
-
-	eng.mu.Lock()
-	state := eng.thermal[eid]
-	eng.mu.Unlock()
-	if state != "hot" {
-		t.Fatalf("expected hot (public proxy traffic active), got %q", state)
+		if state := eng.ThermalState(eid); state != "hot" {
+			t.Fatalf("cycle %d: expected hot (public proxy traffic active), got %q", i, state)
+		}
 	}
 }
 
@@ -195,7 +204,7 @@ func TestPublicProxyColdWakeThermalManaged(t *testing.T) {
 	srv, eng, ts := setupPublicProxy(t)
 	sb, eid := publishSandbox(t, srv, eng, "cold-thermal", "cold-therm", 8080)
 
-	cfg := ThermalConfig{WarmTimeout: 50 * time.Millisecond, ColdTimeout: time.Hour}
+	cfg := ThermalConfig{WarmTimeout: 30 * time.Second, ColdTimeout: time.Hour}
 
 	// Cold sandbox
 	eng.mu.Lock()
