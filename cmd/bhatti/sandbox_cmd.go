@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -287,25 +286,13 @@ with its own kernel, filesystem, and network.`,
 		}
 
 		var sb map[string]any
-		resp, err := apiRequest("POST", "/sandboxes", req)
+		existing, err := postSandbox(cmd, "/sandboxes", req, &sb)
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close()
-		checkServerVersion(resp)
-		if resp.StatusCode >= 400 {
-			var errBody struct {
-				Error string `json:"error"`
-			}
-			json.NewDecoder(resp.Body).Decode(&errBody)
-			return fmt.Errorf("%s: %s", resp.Status, errBody.Error)
-		}
-		json.NewDecoder(resp.Body).Decode(&sb)
 
 		sbName, _ := sb["name"].(string)
 		addToCompletionCache(sbName)
-
-		existing := resp.Header.Get("X-Bhatti-Existing") == "true"
 
 		if isJSON(cmd) {
 			outputJSON(sb)
@@ -363,6 +350,7 @@ with its own kernel, filesystem, and network.`,
 }
 
 func init() {
+	addWaitCapacityFlag(createCmd)
 	createCmd.Flags().String("name", "", "Sandbox name")
 	createCmd.Flags().String("image", "", "Rootfs image name")
 	createCmd.Flags().String("from", "", "Fork an existing sandbox (instant memory copy)")

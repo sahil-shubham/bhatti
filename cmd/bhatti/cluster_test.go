@@ -256,6 +256,7 @@ func TestClusterLifecycle(t *testing.T) {
 	}
 	low := members[idx]
 	delete(low.CommandVersions, "user.create")
+	delete(low.CommandVersions, "user.update_limits")
 	if err := b.store.UpsertMember(ctx, low); err != nil {
 		t.Fatal(err)
 	}
@@ -267,9 +268,23 @@ func TestClusterLifecycle(t *testing.T) {
 	if _, err := a.store.GetUserByName(ctx, "blocked"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("refused user creation reached the replica: %v", err)
 	}
+	limits := store.UserLimits{MaxSandboxes: new(24)}
+	if _, err := a.store.UpdateUserLimits(ctx, "replicated", limits); !errors.As(err, &pending) ||
+		pending.Type != "user.update_limits" || pending.Version != 1 {
+		t.Fatalf("command gate did not reject a new command missing from bravo: %v", err)
+	}
+	if u, err := a.store.GetUserByName(ctx, "replicated"); err != nil || u.MaxSandboxes != 0 {
+		t.Fatalf("refused limit update reached the replica: %+v (%v)", u, err)
+	}
 	low.CommandVersions = b.store.MaxCommandVersions()
 	if err := b.store.UpsertMember(ctx, low); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := b.store.UpdateUserLimits(ctx, "replicated", limits); err != nil {
+		t.Fatalf("advertising command enabled on all members: %v", err)
+	}
+	if u, err := a.store.GetUserByName(ctx, "replicated"); err != nil || u.MaxSandboxes != 24 {
+		t.Fatalf("limit update on leader: %+v (%v)", u, err)
 	}
 	if err := b.admin.SetCordoned(ctx, "bravo", false); err != nil {
 		t.Fatal(err)

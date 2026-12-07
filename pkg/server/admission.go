@@ -27,7 +27,7 @@ func (s *Server) checkSandboxQuota(w http.ResponseWriter, r *http.Request, user 
 	}
 	if count >= user.MaxSandboxes {
 		quota := &store.SandboxQuotaExceeded{Count: count, Max: user.MaxSandboxes}
-		errRespCode(w, http.StatusTooManyRequests, codeQuotaExceeded, quota.Error())
+		writeQuotaExceeded(w, quota)
 		return false
 	}
 	return true
@@ -357,7 +357,7 @@ func (s *Server) writeReservationError(w http.ResponseWriter, r *http.Request, s
 	var conflict *store.SandboxNameConflict
 	switch {
 	case errors.As(err, &quota):
-		errRespCode(w, http.StatusTooManyRequests, codeQuotaExceeded, quota.Error())
+		writeQuotaExceeded(w, quota)
 	case errors.As(err, &capacity):
 		writeCapacityUnavailable(w)
 	case returnExisting && errors.As(err, &conflict):
@@ -374,6 +374,11 @@ func (s *Server) writeReservationError(w http.ResponseWriter, r *http.Request, s
 		// fail its insert and reply with the standard internal-error body.
 		errRespInternal(w, r, "store sandbox failed", err)
 	}
+}
+
+func writeQuotaExceeded(w http.ResponseWriter, err *store.SandboxQuotaExceeded) {
+	w.Header().Set("Retry-After", "5")
+	errRespCode(w, http.StatusTooManyRequests, codeQuotaExceeded, err.Error())
 }
 
 func writeCapacityUnavailable(w http.ResponseWriter) {

@@ -19,11 +19,17 @@ type LocalAdmin struct {
 	RecordEvent func(store.Event)
 }
 
+const (
+	DefaultUserMaxSandboxes = 5
+	DefaultUserMaxCPUs      = 4
+	DefaultUserMaxMemoryMB  = 4096
+)
+
 type LocalUserCreate struct {
 	Name                  string `json:"name"`
-	MaxSandboxes          int    `json:"max_sandboxes"`
-	MaxCPUsPerSandbox     int    `json:"max_cpus_per_sandbox"`
-	MaxMemoryMBPerSandbox int    `json:"max_memory_mb_per_sandbox"`
+	MaxSandboxes          *int   `json:"max_sandboxes,omitempty"`
+	MaxCPUsPerSandbox     *int   `json:"max_cpus_per_sandbox,omitempty"`
+	MaxMemoryMBPerSandbox *int   `json:"max_memory_mb_per_sandbox,omitempty"`
 }
 
 type LocalUserCredential struct {
@@ -49,7 +55,22 @@ func newLocalAPIKey() string {
 	return "bht_" + hex.EncodeToString(b[:])
 }
 
+func localUserLimit(limit *int, fallback int) int {
+	if limit == nil {
+		return fallback
+	}
+	return *limit
+}
+
 func (a LocalAdmin) CreateUser(ctx context.Context, req LocalUserCreate) (LocalUserCredential, error) {
+	limits := store.UserLimits{
+		MaxSandboxes:          req.MaxSandboxes,
+		MaxCPUsPerSandbox:     req.MaxCPUsPerSandbox,
+		MaxMemoryMBPerSandbox: req.MaxMemoryMBPerSandbox,
+	}
+	if err := limits.Validate(); err != nil {
+		return LocalUserCredential{}, err
+	}
 	key := newLocalAPIKey()
 	var id [4]byte
 	rand.Read(id[:])
@@ -57,9 +78,9 @@ func (a LocalAdmin) CreateUser(ctx context.Context, req LocalUserCreate) (LocalU
 		ID:                    "usr_" + hex.EncodeToString(id[:]),
 		Name:                  req.Name,
 		APIKeyHash:            sha256Hex(key),
-		MaxSandboxes:          req.MaxSandboxes,
-		MaxCPUsPerSandbox:     req.MaxCPUsPerSandbox,
-		MaxMemoryMBPerSandbox: req.MaxMemoryMBPerSandbox,
+		MaxSandboxes:          localUserLimit(req.MaxSandboxes, DefaultUserMaxSandboxes),
+		MaxCPUsPerSandbox:     localUserLimit(req.MaxCPUsPerSandbox, DefaultUserMaxCPUs),
+		MaxMemoryMBPerSandbox: localUserLimit(req.MaxMemoryMBPerSandbox, DefaultUserMaxMemoryMB),
 	}
 	subnet, err := a.Store.CreateUserWithSubnet(ctx, u)
 	if err != nil {
@@ -73,6 +94,22 @@ func (a LocalAdmin) CreateUser(ctx context.Context, req LocalUserCreate) (LocalU
 		Meta: map[string]any{"name": u.Name, "max_sandboxes": u.MaxSandboxes, "subnet_index": subnet},
 	})
 	return LocalUserCredential{ID: u.ID, Name: u.Name, SubnetIndex: subnet, APIKey: key}, nil
+}
+
+func (a LocalAdmin) UpdateUserLimits(ctx context.Context, name string, limits store.UserLimits) (store.User, error) {
+	u, err := a.Store.UpdateUserLimits(ctx, name, limits)
+	if err != nil {
+		return store.User{}, err
+	}
+	a.RecordEvent(store.Event{
+		Type: "user.limits_updated", UserID: u.ID,
+		Meta: map[string]any{
+			"name": u.Name, "max_sandboxes": u.MaxSandboxes, "max_cpus_per_sandbox": u.MaxCPUsPerSandbox,
+			"max_memory_mb_per_sandbox": u.MaxMemoryMBPerSandbox, "max_volume_storage_mb": u.MaxVolumeStorageMB,
+			"max_images": u.MaxImages, "max_snapshots": u.MaxSnapshots,
+		},
+	})
+	return u, nil
 }
 
 func (a LocalAdmin) ListUsers(ctx context.Context, includeCounts bool) (LocalUserList, error) {
@@ -176,6 +213,20 @@ func (s *Server) handleLocalAdmin(w http.ResponseWriter, r *http.Request) {
 			user, err := a.CreateUser(ctx, req)
 			writeLocalAdminResult(w, http.StatusCreated, user, err)
 			return
+		case http.MethodPatch:
+			name := r.URL.Query().Get("name")
+			if name == "" {
+				errResp(w, http.StatusBadRequest, "user name is required")
+				return
+			}
+			var limits store.UserLimits
+			if err := readJSON(r, &limits); err != nil {
+				errResp(w, http.StatusBadRequest, "invalid json: "+err.Error())
+				return
+			}
+			user, err := a.UpdateUserLimits(ctx, name, limits)
+			writeLocalAdminResult(w, http.StatusOK, user, err)
+			return
 		case http.MethodDelete:
 			writeLocalAdminResult(w, http.StatusNoContent, nil, a.DeleteUser(ctx, r.URL.Query().Get("name")))
 			return
@@ -219,7 +270,7 @@ func writeLocalAdminResult(w http.ResponseWriter, status int, result any, err er
 		errResp(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrInUse):
 		errResp(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrInvalidClusterConfig):
+	case errors.Is(err, ErrInvalidClusterConfig), errors.Is(err, store.ErrInvalidUserLimits):
 		errResp(w, http.StatusBadRequest, err.Error())
 	case err != nil:
 		errResp(w, http.StatusInternalServerError, err.Error())

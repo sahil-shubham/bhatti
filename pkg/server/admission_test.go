@@ -98,9 +98,22 @@ func TestConcurrentSameNameCreateBootsOnce(t *testing.T) {
 			t.Fatalf("loser got %+v, want the committed sandbox %+v", existing, made)
 		}
 		retry := admissionRequest(srv, t.Context(), http.MethodPost, "/sandboxes", `{"name":"once"}`)
-		if retry.Code != 429 || retry.Header().Get("Retry-After") != "" ||
+		if retry.Code != 429 || retry.Header().Get("Retry-After") != "5" ||
 			retry.Body.String() != "{\"code\":\"quota_exceeded\",\"error\":\"sandbox limit reached (1/1)\"}\n" {
 			t.Fatalf("a retry at the committed limit: %d %s headers %v", retry.Code, retry.Body, retry.Header())
+		}
+
+		// Losing the successful response must still be recoverable when
+		// that create consumed the final slot.
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/sandboxes", strings.NewReader(`{"name":"once"}`))
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req.Header.Set("X-Bhatti-Create-Replay", "true")
+		replay := httptest.NewRecorder()
+		srv.ServeHTTP(replay, req)
+		var replayed store.Sandbox
+		if err := json.Unmarshal(replay.Body.Bytes(), &replayed); err != nil ||
+			replay.Code != 200 || replay.Header().Get("X-Bhatti-Existing") != "true" || replayed.ID != made.ID || eng.creates.Load() != 1 {
+			t.Fatalf("lost-response replay created or returned the wrong sandbox: %d %s (%v)", replay.Code, replay.Body, err)
 		}
 	})
 }

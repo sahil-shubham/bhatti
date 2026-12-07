@@ -1141,8 +1141,8 @@ const (
 	// codeRateLimited: refused before any handler ran; retrying after
 	// Retry-After is safe for every method.
 	codeRateLimited = "rate_limited"
-	// codeQuotaExceeded: the owner is at a limit; waiting doesn't help, freeing
-	// or raising it does.
+	// codeQuotaExceeded: the owner is at a limit; opt-in clients poll while
+	// existing sandboxes finish or an operator raises the limit.
 	codeQuotaExceeded       = "quota_exceeded"
 	codeCapacityUnavailable = "capacity_unavailable"
 )

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -19,6 +20,38 @@ type User struct {
 	MaxImages             int       `json:"max_images"`
 	MaxSnapshots          int       `json:"max_snapshots"`
 	CreatedAt             time.Time `json:"created_at"`
+}
+
+// UserLimits is a partial update; nil fields leave the stored limits alone.
+type UserLimits struct {
+	MaxSandboxes          *int `json:"max_sandboxes,omitempty"`
+	MaxCPUsPerSandbox     *int `json:"max_cpus_per_sandbox,omitempty"`
+	MaxMemoryMBPerSandbox *int `json:"max_memory_mb_per_sandbox,omitempty"`
+	MaxVolumeStorageMB    *int `json:"max_volume_storage_mb,omitempty"`
+	MaxImages             *int `json:"max_images,omitempty"`
+	MaxSnapshots          *int `json:"max_snapshots,omitempty"`
+}
+
+var ErrInvalidUserLimits = errors.New("invalid user limits")
+
+func (l UserLimits) Validate() error {
+	for _, limit := range [...]struct {
+		name string
+		got  *int
+		max  int
+	}{
+		{"max_sandboxes", l.MaxSandboxes, 10_000},
+		{"max_cpus_per_sandbox", l.MaxCPUsPerSandbox, 255},
+		{"max_memory_mb_per_sandbox", l.MaxMemoryMBPerSandbox, 1 << 20},
+		{"max_volume_storage_mb", l.MaxVolumeStorageMB, 1 << 30},
+		{"max_images", l.MaxImages, 10_000},
+		{"max_snapshots", l.MaxSnapshots, 10_000},
+	} {
+		if limit.got != nil && (*limit.got < 1 || *limit.got > limit.max) {
+			return wrap(ErrInvalidUserLimits, "%s must be between 1 and %d", limit.name, limit.max)
+		}
+	}
+	return nil
 }
 
 func (s *Store) CreateUser(ctx context.Context, u User) error {
@@ -175,22 +208,55 @@ func applyRotateUserKey(ctx context.Context, tx *sql.Tx, _ CommandHeader, a rota
 	return nil
 }
 
-// --- Templates ---
+// UpdateUserLimits commits only the supplied limits and returns the updated user
+// without credentials. Selecting it in the mutation keeps concurrent patches
+// from overwriting each other's fields or changing the returned result.
+func (s *Store) UpdateUserLimits(ctx context.Context, name string, limits UserLimits) (User, error) {
+	if limits == (UserLimits{}) {
+		return User{}, wrap(ErrInvalidUserLimits, "at least one user limit is required")
+	}
+	if err := limits.Validate(); err != nil {
+		return User{}, err
+	}
+	var u User
+	err := s.propose(ctx, cmdUpdateUserLimits, commandV1, updateUserLimitsArgs{Name: name, UserLimits: limits}, &u)
+	return u, err
+}
+
+type updateUserLimitsArgs struct {
+	Name string
+	UserLimits
+}
+
+func applyUpdateUserLimits(ctx context.Context, tx *sql.Tx, _ CommandHeader, a updateUserLimitsArgs) (User, error) {
+	u, err := scanUser(tx.QueryRowContext(ctx, `UPDATE users SET
+		max_sandboxes = COALESCE(?, max_sandboxes),
+		max_cpus_per_sandbox = COALESCE(?, max_cpus_per_sandbox),
+		max_memory_mb_per_sandbox = COALESCE(?, max_memory_mb_per_sandbox),
+		max_volume_storage_mb = COALESCE(?, max_volume_storage_mb),
+		max_images = COALESCE(?, max_images),
+		max_snapshots = COALESCE(?, max_snapshots)
+		WHERE name = ? RETURNING `+userSelectCols,
+		a.MaxSandboxes, a.MaxCPUsPerSandbox, a.MaxMemoryMBPerSandbox,
+		a.MaxVolumeStorageMB, a.MaxImages, a.MaxSnapshots, a.Name))
+	if errors.Is(err, ErrNotFound) {
+		return User{}, wrap(ErrNotFound, "user %q not found", a.Name)
+	}
+	if err != nil {
+		return User{}, err
+	}
+	u.APIKeyHash = ""
+	return *u, nil
+}
 
 func (s *Store) GetUserByName(ctx context.Context, name string) (*User, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	var u User
-	err := s.db.QueryRowContext(
-		ctx, `SELECT id, name, api_key_hash, max_sandboxes, max_cpus_per_sandbox,
-		 max_memory_mb_per_sandbox, subnet_index, created_at
-		 FROM users WHERE name = ?`, name).Scan(
-		&u.ID, &u.Name, &u.APIKeyHash, &u.MaxSandboxes, &u.MaxCPUsPerSandbox,
-		&u.MaxMemoryMBPerSandbox, &u.SubnetIndex, &u.CreatedAt)
-	if err != nil {
-		return nil, noRows(err, "user %q not found", name)
+	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userSelectCols+` FROM users WHERE name = ?`, name))
+	if errors.Is(err, ErrNotFound) {
+		return nil, wrap(ErrNotFound, "user %q not found", name)
 	}
-	return &u, nil
+	return u, err
 }
 
 // ==========================================================================

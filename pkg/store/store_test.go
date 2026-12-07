@@ -545,6 +545,47 @@ func TestUserCRUD(t *testing.T) {
 	}
 }
 
+func TestUpdateUserLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) *Store
+	}{{"standalone", testStore}, {"replicated", testReplicatedStore}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.open(t)
+			ctx := t.Context()
+			user := User{ID: "u", Name: "owner", APIKeyHash: "credential", SubnetIndex: 7,
+				MaxSandboxes: 12, MaxCPUsPerSandbox: 4, MaxMemoryMBPerSandbox: 4096}
+			if err := s.CreateUser(ctx, user); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.UpdateUserLimits(ctx, user.Name, UserLimits{
+				MaxSandboxes: new(24), MaxVolumeStorageMB: new(32768), MaxImages: new(16),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.UpdateUserLimits(ctx, user.Name, UserLimits{
+				MaxCPUsPerSandbox: new(8), MaxMemoryMBPerSandbox: new(8192), MaxSnapshots: new(12),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.UpdateUserLimits(ctx, user.Name, UserLimits{
+				MaxSandboxes: new(48), MaxImages: new(0),
+			}); !errors.Is(err, ErrInvalidUserLimits) {
+				t.Fatalf("invalid limits: %v", err)
+			}
+			if _, err := s.UpdateUserLimits(ctx, "missing", UserLimits{MaxImages: new(1)}); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing user: %v", err)
+			}
+			got, err := s.GetUserByName(ctx, user.Name)
+			if err != nil || got.ID != user.ID || got.APIKeyHash != user.APIKeyHash || got.SubnetIndex != user.SubnetIndex ||
+				got.MaxSandboxes != 24 || got.MaxCPUsPerSandbox != 8 || got.MaxMemoryMBPerSandbox != 8192 ||
+				got.MaxVolumeStorageMB != 32768 || got.MaxImages != 16 || got.MaxSnapshots != 12 {
+				t.Fatalf("patches did not preserve other fields: %+v (%v)", got, err)
+			}
+		})
+	}
+}
+
 func TestUserDeleteRefusedWithSandboxes(t *testing.T) {
 	s := testStore(t)
 

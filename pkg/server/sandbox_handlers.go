@@ -237,6 +237,24 @@ func (s *Server) handleSandboxCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An interrupted create may have consumed the very slot it is trying
+	// to recover. Keep the legacy quota-first behavior for ordinary requests.
+	if pendingID == "" && r.Header.Get("X-Bhatti-Create-Replay") == "true" && isValidName(req.Name) {
+		existing, err := lookupWithBarrier(r.Context(), s.clusterBarrier, func(ctx context.Context) (*store.Sandbox, error) {
+			return s.store.GetActiveSandboxByName(ctx, user.ID, req.Name)
+		})
+		if err == nil {
+			existingSandboxResponse(w, existing)
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			if !writeClusterError(w, err) {
+				errRespInternal(w, r, "read sandbox failed", err)
+			}
+			return
+		}
+	}
+
 	if !s.checkSandboxQuota(w, r, user) {
 		return
 	}

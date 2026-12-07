@@ -120,7 +120,7 @@ var snapshotResumeCmd = &cobra.Command{
 		if keepHot {
 			body["keep_hot"] = true
 		}
-		if err := apiJSON("POST", "/snapshots/"+args[0]+"/resume", body, &sb); err != nil {
+		if _, err := postSandbox(cmd, "/snapshots/"+args[0]+"/resume", body, &sb); err != nil {
 			return err
 		}
 		if isJSON(cmd) {
@@ -325,6 +325,7 @@ func init() {
 	snapshotCreateCmd.Flags().String("type", "", "Snapshot type: memory (default, RAM+disk) | filesystem (disk-only)")
 	snapshotResumeCmd.Flags().String("name", "", "New sandbox name")
 	snapshotResumeCmd.Flags().Bool("keep-hot", false, "Prevent thermal transitions, e.g. for CI job VMs")
+	addWaitCapacityFlag(snapshotResumeCmd)
 
 	snapshotCmd.AddCommand(snapshotCreateCmd)
 	snapshotCmd.AddCommand(snapshotListCmd)

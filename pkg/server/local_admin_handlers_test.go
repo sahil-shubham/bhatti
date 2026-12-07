@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -71,6 +72,7 @@ func TestLocalAdminRequiresRootUnix(t *testing.T) {
 		})
 	}
 	decodeLocalAdmin(t, serveAs(srv, "", http.MethodPost, "/_local/user-key"), http.StatusNotFound, nil)
+	decodeLocalAdmin(t, serveAs(srv, testAPIKey, http.MethodPatch, "/_local/users?name=test-user"), http.StatusNotFound, nil)
 }
 
 func TestLocalAdminUnixPeerUID(t *testing.T) {
@@ -141,6 +143,42 @@ func TestLocalAdminUserRoundTrip(t *testing.T) {
 	}
 
 	name := url.QueryEscape(created.Name)
+	limits := "/_local/users?name=" + name
+	const update = `{"max_sandboxes":24,"max_volume_storage_mb":30720,"max_images":20,"max_snapshots":9}`
+	srv.store.SetCommandGate(func(typ string, version int) error {
+		if typ == "user.update_limits" {
+			return errors.New("node legacy does not support it")
+		}
+		return nil
+	})
+	refused := serveRootAdmin(srv, http.MethodPatch, limits, update)
+	decodeLocalAdmin(t, refused, http.StatusServiceUnavailable, nil)
+	if body := jsonBody(t, refused); body["code"] != "cluster_upgrade_pending" || !strings.Contains(body["error"], "node legacy") {
+		t.Fatalf("unexpected upgrade refusal: %s", refused.Body)
+	}
+	srv.store.SetCommandGate(nil)
+	unchanged, err := srv.store.GetUser(t.Context(), created.ID)
+	if err != nil || unchanged.MaxSandboxes != 10 {
+		t.Fatalf("refused update changed the user: %+v (%v)", unchanged, err)
+	}
+	for _, bad := range []string{`{}`, `{"max_sandboxes":0}`, `{"max_images":-1}`, `{"max_cpus_per_sandbox":2000000000}`} {
+		decodeLocalAdmin(t, serveRootAdmin(srv, http.MethodPatch, limits, bad), http.StatusBadRequest, nil)
+	}
+	decodeLocalAdmin(t, serveRootAdmin(srv, http.MethodPost, "/_local/users",
+		`{"name":"invalid","max_sandboxes":0}`), http.StatusBadRequest, nil)
+	decodeLocalAdmin(t, serveRootAdmin(srv, http.MethodPatch, "/_local/users?name=missing", update), http.StatusNotFound, nil)
+
+	patch := serveRootAdmin(srv, http.MethodPatch, limits, update)
+	var updated store.User
+	decodeLocalAdmin(t, patch, http.StatusOK, &updated)
+	if updated.ID != created.ID || updated.Name != created.Name || updated.SubnetIndex != created.SubnetIndex ||
+		updated.MaxSandboxes != 24 || updated.MaxCPUsPerSandbox != 2 || updated.MaxMemoryMBPerSandbox != 2048 ||
+		updated.MaxVolumeStorageMB != 30720 || updated.MaxImages != 20 || updated.MaxSnapshots != 9 ||
+		strings.Contains(patch.Body.String(), created.APIKey) || strings.Contains(patch.Body.String(), sha256Hex(created.APIKey)) {
+		t.Fatalf("wrong limit update: %s", patch.Body)
+	}
+	decodeLocalAdmin(t, serveAs(srv, created.APIKey, http.MethodGet, "/images"), http.StatusOK, nil)
+
 	var rotated LocalUserCredential
 	decodeLocalAdmin(t, serveRootAdmin(srv, http.MethodPost, "/_local/user-key?name="+name, ""), http.StatusOK, &rotated)
 	decodeLocalAdmin(t, serveAs(srv, created.APIKey, http.MethodGet, "/images"), http.StatusUnauthorized, nil)
@@ -161,9 +199,18 @@ func TestLocalAdminUserRoundTrip(t *testing.T) {
 			t.Errorf("audit event %q has the wrong user name: %v", e.Type, e.Meta)
 		}
 	}
-	if len(events) != 3 || !types["user.created"] || !types["user.key_rotated"] || !types["user.deleted"] {
+	if len(events) != 4 || !types["user.created"] || !types["user.limits_updated"] || !types["user.key_rotated"] || !types["user.deleted"] {
 		t.Fatalf("missing user audit events: %v", events)
 	}
+}
+
+func TestLocalAdminLimitUpdateAllowsNextSandbox(t *testing.T) {
+	srv, _ := setupAdmission(t, newMockEngine(), 1)
+	ctx := t.Context()
+	decodeLocalAdmin(t, admissionRequest(srv, ctx, http.MethodPost, "/sandboxes", `{"name":"first"}`), http.StatusCreated, nil)
+	decodeLocalAdmin(t, admissionRequest(srv, ctx, http.MethodPost, "/sandboxes", `{"name":"second"}`), http.StatusTooManyRequests, nil)
+	decodeLocalAdmin(t, serveRootAdmin(srv, http.MethodPatch, "/_local/users?name=owner", `{"max_sandboxes":2}`), http.StatusOK, nil)
+	decodeLocalAdmin(t, admissionRequest(srv, ctx, http.MethodPost, "/sandboxes", `{"name":"second"}`), http.StatusCreated, nil)
 }
 
 func TestLocalAdminConcurrentSubnets(t *testing.T) {

@@ -883,14 +883,14 @@ func TestSandboxCountLimit(t *testing.T) {
 		}
 	})
 
-	// 4th should fail as a quota refusal: no Retry-After, since waiting won't help.
 	resp := alice(t, "POST", "/sandboxes", map[string]any{
 		"name": uniqueName(t, "limit-over"),
 	})
 	var body map[string]string
 	decodeJSON(t, resp, &body)
-	if resp.StatusCode != 429 || body["code"] != codeQuotaExceeded || resp.Header.Get("Retry-After") != "" {
-		t.Fatalf("over the count: %d %v Retry-After=%q, want 429 %s without Retry-After",
+	if resp.StatusCode != 429 || body["code"] != codeQuotaExceeded || body["error"] != "sandbox limit reached (3/3)" ||
+		resp.Header.Get("Retry-After") != "5" {
+		t.Fatalf("over the count: %d %v Retry-After=%q, want 429 %s with Retry-After=5",
 			resp.StatusCode, body, resp.Header.Get("Retry-After"), codeQuotaExceeded)
 	}
 }

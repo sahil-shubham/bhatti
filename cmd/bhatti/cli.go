@@ -230,12 +230,23 @@ func cliSocketPath(cfg *pkg.Config, systemSocket string) (string, error) {
 // --- HTTP helpers ---
 
 func apiRequest(method, path string, body any) (*http.Response, error) {
+	req, err := newAPIRequest(context.Background(), method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	return httpClient().Do(req)
+}
+
+func newAPIRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {
 	var r io.Reader
 	if body != nil {
-		data, _ := json.Marshal(body)
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
 		r = bytes.NewReader(data)
 	}
-	req, err := http.NewRequest(method, apiURL+path, r)
+	req, err := http.NewRequestWithContext(ctx, method, apiURL+path, r)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +254,7 @@ func apiRequest(method, path string, body any) (*http.Response, error) {
 	if apiToken != "" {
 		req.Header.Set("Authorization", "Bearer "+apiToken)
 	}
-	return httpClient().Do(req)
+	return req, nil
 }
 
 func apiJSON(method, path string, body any, result any) error {
@@ -267,18 +278,20 @@ func apiJSON(method, path string, body any, result any) error {
 
 // apiErrorFromResponse turns an error response ({"error": "..."}) into an
 // *apiError so every command prints the server's message the same way.
-func apiErrorFromResponse(resp *http.Response) error {
+func apiErrorFromResponse(resp *http.Response) *apiError {
 	var errBody struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	json.NewDecoder(resp.Body).Decode(&errBody)
-	return &apiError{status: resp.Status, message: errBody.Error}
+	return &apiError{status: resp.Status, message: errBody.Error, code: errBody.Code}
 }
 
 // apiError wraps server errors with actionable recovery hints (B3).
 type apiError struct {
 	status  string
 	message string
+	code    string
 }
 
 func (e *apiError) Error() string {
@@ -622,14 +635,18 @@ func baseTransport() http.RoundTripper {
 	return remoteHTTPTransport
 }
 
-// The rate-limit and cluster retry layer wraps the timing transport so
-// --timing reports only the attempt that answered.
-func httpClient() *http.Client {
-	var tr http.RoundTripper = baseTransport()
+func timedAPITransport() http.RoundTripper {
+	tr := baseTransport()
 	if currentTiming != nil {
 		tr = &timingTransport{inner: tr, timing: currentTiming}
 	}
-	return &http.Client{Transport: &rateLimitTransport{inner: tr, policy: rateLimitRetry}}
+	return tr
+}
+
+// The rate-limit and cluster retry layer wraps the timing transport so
+// --timing reports only the attempt that answered.
+func httpClient() *http.Client {
+	return &http.Client{Transport: &rateLimitTransport{inner: timedAPITransport(), policy: rateLimitRetry}}
 }
 
 // wsDialer returns a websocket dialer that honors the unix control socket.

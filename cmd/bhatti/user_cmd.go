@@ -21,11 +21,12 @@ import (
 )
 
 var userCmd = &cobra.Command{
-	Use:   "user <create|list|delete|rotate-key>",
+	Use:   "user <create|list|update|delete|rotate-key>",
 	Short: "Manage users on the server",
 	Long:  "Run user management commands on the bhatti server with sudo, not remotely.",
 	Example: `  sudo bhatti user create --name alice --max-sandboxes 10
   sudo bhatti user list
+  sudo bhatti user update alice --max-sandboxes 20
   sudo bhatti user rotate-key alice
   sudo bhatti user delete alice`,
 }
@@ -45,9 +46,9 @@ var userCreateCmd = &cobra.Command{
 
 		req := server.LocalUserCreate{
 			Name:                  name,
-			MaxSandboxes:          maxSandboxes,
-			MaxCPUsPerSandbox:     maxCPUs,
-			MaxMemoryMBPerSandbox: maxMemory,
+			MaxSandboxes:          &maxSandboxes,
+			MaxCPUsPerSandbox:     &maxCPUs,
+			MaxMemoryMBPerSandbox: &maxMemory,
 		}
 		var user server.LocalUserCredential
 		if err := callLocalAdmin(cmd, http.MethodPost, "/_local/users", req, &user, func(a server.LocalAdmin) error {
@@ -101,13 +102,53 @@ var userListCmd = &cobra.Command{
 		if wantJSON {
 			outputJSON(list.Users)
 		} else {
-			fmt.Printf("%-12s %-20s %-8s %-6s %-6s %-8s\n",
-				"ID", "NAME", "SANDBOXES", "CPUS", "MEM", "SUBNET")
+			fmt.Printf("%-12s %-20s %-12s %-6s %-8s %-8s %-10s %-7s %s\n",
+				"ID", "NAME", "SANDBOXES", "CPUS", "MEM_MB", "SUBNET", "VOLUME_MB", "IMAGES", "SNAPSHOTS")
 			for i, u := range list.Users {
-				fmt.Printf("%-12s %-20s %d/%-6d %-6d %-6d %-8d\n",
-					u.ID, u.Name, list.SandboxCounts[i], u.MaxSandboxes,
-					u.MaxCPUsPerSandbox, u.MaxMemoryMBPerSandbox, u.SubnetIndex)
+				fmt.Printf("%-12s %-20s %-12s %-6d %-8d %-8d %-10d %-7d %d\n",
+					u.ID, u.Name, fmt.Sprintf("%d/%d", list.SandboxCounts[i], u.MaxSandboxes),
+					u.MaxCPUsPerSandbox, u.MaxMemoryMBPerSandbox, u.SubnetIndex,
+					u.MaxVolumeStorageMB, u.MaxImages, u.MaxSnapshots)
 			}
+		}
+		return nil
+	},
+}
+
+var userUpdateCmd = &cobra.Command{
+	Use:   "update <name>",
+	Short: "Update a user's resource limits",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		limit := func(flag string) *int {
+			if !cmd.Flags().Changed(flag) {
+				return nil
+			}
+			value, _ := cmd.Flags().GetInt(flag)
+			return &value
+		}
+		req := store.UserLimits{
+			MaxSandboxes:          limit("max-sandboxes"),
+			MaxCPUsPerSandbox:     limit("max-cpus"),
+			MaxMemoryMBPerSandbox: limit("max-memory"),
+			MaxVolumeStorageMB:    limit("max-volume-storage"),
+			MaxImages:             limit("max-images"),
+			MaxSnapshots:          limit("max-snapshots"),
+		}
+		name := args[0]
+		path := "/_local/users?name=" + url.QueryEscape(name)
+		var user store.User
+		if err := callLocalAdmin(cmd, http.MethodPatch, path, req, &user, func(a server.LocalAdmin) error {
+			var err error
+			user, err = a.UpdateUserLimits(cmd.Context(), name, req)
+			return err
+		}); err != nil {
+			return err
+		}
+		if isJSON(cmd) {
+			outputJSON(user)
+		} else {
+			fmt.Printf("updated limits for user %q\n", user.Name)
 		}
 		return nil
 	},
@@ -169,12 +210,20 @@ var userRotateKeyCmd = &cobra.Command{
 
 func init() {
 	userCreateCmd.Flags().String("name", "", "User name (required)")
-	userCreateCmd.Flags().Int("max-sandboxes", 5, "Max sandboxes for this user")
-	userCreateCmd.Flags().Int("max-cpus", 4, "Max CPUs per sandbox")
-	userCreateCmd.Flags().Int("max-memory", 4096, "Max memory MB per sandbox")
+	userCreateCmd.Flags().Int("max-sandboxes", server.DefaultUserMaxSandboxes, "Max sandboxes for this user")
+	userCreateCmd.Flags().Int("max-cpus", server.DefaultUserMaxCPUs, "Max CPUs per sandbox")
+	userCreateCmd.Flags().Int("max-memory", server.DefaultUserMaxMemoryMB, "Max memory MB per sandbox")
+
+	userUpdateCmd.Flags().Int("max-sandboxes", 0, "Max sandboxes for this user")
+	userUpdateCmd.Flags().Int("max-cpus", 0, "Max CPUs per sandbox")
+	userUpdateCmd.Flags().Int("max-memory", 0, "Max memory MB per sandbox")
+	userUpdateCmd.Flags().Int("max-volume-storage", 0, "Max total persistent volume storage in MB")
+	userUpdateCmd.Flags().Int("max-images", 0, "Max custom images for this user")
+	userUpdateCmd.Flags().Int("max-snapshots", 0, "Max snapshots for this user")
 
 	userCmd.AddCommand(userCreateCmd)
 	userCmd.AddCommand(userListCmd)
+	userCmd.AddCommand(userUpdateCmd)
 	userDeleteCmd.Flags().BoolP("yes", "y", false, "Skip confirmation")
 	userCmd.AddCommand(userDeleteCmd)
 	userCmd.AddCommand(userRotateKeyCmd)

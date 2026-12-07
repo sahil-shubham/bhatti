@@ -14,8 +14,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// retryPolicy bounds waiting for refusals that precede the handler. A quota
-// refusal or a cluster write whose outcome is unknown has no Retry-After.
+// retryPolicy bounds the short automatic retries for pre-handler refusals.
+// Admission quota and capacity have their own opt-in deadline.
 type retryPolicy struct {
 	maxRetries int
 	maxWait    time.Duration // cap on a single Retry-After wait
@@ -29,6 +29,8 @@ var rateLimitRetry = retryPolicy{
 	jitter:     250 * time.Millisecond,
 	sleep:      sleepCtx,
 }
+
+var sleepForCapacity = sleepCtx
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
@@ -52,7 +54,12 @@ func (p retryPolicy) delay(resp *http.Response, retries int) (time.Duration, boo
 	if err != nil || secs < 0 {
 		return 0, false
 	}
-	if resp.StatusCode == http.StatusServiceUnavailable && (resp.Body == nil || !retryableClusterRefusal(resp)) {
+	var code string
+	if resp.Body != nil {
+		code = retryResponseCode(resp)
+	}
+	if code == "quota_exceeded" ||
+		(resp.StatusCode == http.StatusServiceUnavailable && code != "cluster_unavailable" && code != "node_unavailable") {
 		return 0, false
 	}
 	// Compared in seconds first so an absurd header cannot overflow Duration.
@@ -66,9 +73,8 @@ func (p retryPolicy) delay(resp *http.Response, retries int) (time.Duration, boo
 	return d, true
 }
 
-// A foreign or unrelated 503 is not a retry signal. Keep the original body
-// readable if the caller needs to report it.
-func retryableClusterRefusal(resp *http.Response) bool {
+// Inspect the code without consuming the body needed by the caller.
+func retryResponseCode(resp *http.Response) string {
 	var prefix bytes.Buffer
 	var problem struct {
 		Code string `json:"code"`
@@ -78,7 +84,10 @@ func retryableClusterRefusal(resp *http.Response) bool {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(&prefix, resp.Body), resp.Body}
-	return err == nil && (problem.Code == "cluster_unavailable" || problem.Code == "node_unavailable")
+	if err != nil {
+		return ""
+	}
+	return problem.Code
 }
 
 // rateLimitTransport retries safe rate-limit and cluster refusals. A body with

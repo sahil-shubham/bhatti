@@ -176,7 +176,9 @@ func TestCreateAllowSiblingsAndInspectPolicy(t *testing.T) {
 	})
 	flags.Set("name", "workers")
 	flags.Set("allow-siblings", "true")
-	if err := createCmd.RunE(createCmd, nil); err != nil {
+	cmd := *createCmd
+	cmd.SetContext(t.Context())
+	if err := cmd.RunE(&cmd, nil); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	np, ok := sent["net_policy"].(map[string]any)

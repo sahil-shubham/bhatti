@@ -609,8 +609,9 @@ func TestClusterPlacementRetriesOnlyPreBootRefusal(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+tightKey)
 	quota := httptest.NewRecorder()
 	a.srv.ServeHTTP(quota, req)
-	if quota.Code != 429 || quota.Body.String() != "{\"code\":\"quota_exceeded\",\"error\":\"sandbox limit reached (1/1)\"}\n" {
-		t.Fatalf("no-fit placement masked quota refusal: %d %s", quota.Code, quota.Body)
+	if quota.Code != 429 || quota.Header().Get("Retry-After") != "5" ||
+		quota.Body.String() != "{\"code\":\"quota_exceeded\",\"error\":\"sandbox limit reached (1/1)\"}\n" {
+		t.Fatalf("no-fit placement masked quota refusal: %d %s headers %v", quota.Code, quota.Body, quota.Header())
 	}
 }
 

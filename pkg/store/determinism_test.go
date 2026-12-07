@@ -133,6 +133,15 @@ func replayStoreMutations(t *testing.T, s *Store) {
 	}
 	must(s.DeleteUser(ctx, "unused"))
 	must(s.RotateUserKey(ctx, "usr", "rotated-key"))
+	if _, err := s.UpdateUserLimits(later, "owner", UserLimits{
+		MaxSandboxes: new(8), MaxCPUsPerSandbox: new(4), MaxMemoryMBPerSandbox: new(4096),
+		MaxVolumeStorageMB: new(32768), MaxImages: new(20), MaxSnapshots: new(9),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateUserLimits(ctx, "owner", UserLimits{MaxCPUsPerSandbox: new(8)}); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"sb1", "sb2"} {
 		must(s.CreateSandbox(ctx, Sandbox{
 			ID: id, Name: id, CreatedBy: "usr", Status: "running", KeepHot: true, CreatedAt: at,

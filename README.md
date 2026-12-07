@@ -235,7 +235,8 @@ Each tier name (`images/rootfs-<tier>-<arch>.ext4`) is a symlink to an immutable
 |---------|-------------|
 | `serve` | Start the bhatti daemon |
 | `user create` | Create a user with API key and resource limits |
-| `user list` | List users |
+| `user list` | List users and their resource limits |
+| `user update` | Change the specified resource limits for an existing user |
 | `user rotate-key` | Rotate a user's API key |
 | `admin status` | System overview (sandboxes, memory, disk) |
 | `admin events` | Query the event log |
@@ -322,11 +323,14 @@ Each user gets their own API key, sandbox limits, and network:
 ```bash
 sudo bhatti user create --name alice --max-sandboxes 5
 # → API key: bht_...  (shown once)
+sudo bhatti user update alice --max-sandboxes 12 --max-snapshots 8
+sudo bhatti user list
 ```
 
 - **API scoping** — users see only their own sandboxes and secrets
 - **Network isolation** — a per-owner `bhatti-netd` gateway (userspace gVisor netstack): egress is policed (the host, private ranges, and cloud metadata are denied by default), same-owner sandboxes can reach each other, and cross-owner traffic is isolated
-- **Resource caps** — per-user limits on sandbox count, CPUs, and memory
+- **Resource caps** — per-user limits on sandbox count, CPUs, memory, persistent volume storage, images, and snapshots
+- **Wait for room in CI** — opt in with `--wait-capacity 15m` on `create` (including `create --from`) or `snapshot resume`, or set `BHATTI_WAIT_CAPACITY=15m` once for the job. The CLI waits for quota or host capacity to free up rather than failing on the first refusal.
 - **Rate limiting** — per-user token buckets (30 creates/min, 600 execs/min, 1200 reads/min)
 - **Secrets** — encrypted at rest (age), scoped per user. With a grant (`bhatti secret grant`, or `create --secret-grant NAME@host`) the sandbox never holds the value: it gets a placeholder, and its `bhatti-netd` swaps in the real value only in request headers of HTTPS connections to the granted hosts, verified against the system roots. A placeholder elsewhere in a request (URL, body) is refused; every use and refusal is an event. Revoking a grant stops new connections at once; connections already open keep the value until they close. A fork, and every sandbox resumed from a snapshot, holds its source's placeholders, so it gets a copy of each of the source's active grants (same placeholder, hosts and expiry; listed by `bhatti secret grants`, revoked on its own). A snapshot keeps them when it is taken, even if the source is destroyed later, but they are not exported. Deleting the secret revokes every copy.
 

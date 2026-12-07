@@ -59,6 +59,7 @@ const (
 	cmdDeleteUser           = "user.delete"
 	cmdCreateUserWithSubnet = "user.create_with_subnet"
 	cmdRotateUserKey        = "user.rotate_key"
+	cmdUpdateUserLimits     = "user.update_limits"
 
 	cmdSetSecret    = "secret.set"
 	cmdDeleteSecret = "secret.delete"
@@ -189,6 +190,7 @@ var commandRegistry = map[commandKey]commandHandler{
 	{cmdDeleteUser, commandV1}:           mutation(applyDeleteUser),
 	{cmdCreateUserWithSubnet, commandV1}: withResult(applyCreateUserWithSubnet),
 	{cmdRotateUserKey, commandV1}:        mutation(applyRotateUserKey),
+	{cmdUpdateUserLimits, commandV1}:     withResult(applyUpdateUserLimits),
 
 	{cmdSetSecret, commandV1}:    mutation(applySetSecret),
 	{cmdDeleteSecret, commandV1}: mutation(applyDeleteSecret),

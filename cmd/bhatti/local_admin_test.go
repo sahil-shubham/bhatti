@@ -135,11 +135,72 @@ func TestUserCLIJSONLifecycle(t *testing.T) {
 		t.Fatal("user create --json must identify the new user and disclose one API key")
 	}
 
+	update, _, err := userCmd.Find([]string{"update"})
+	if err != nil || update == userCmd {
+		t.Fatalf("user update is not available: %v", err)
+	}
+	patch := &cobra.Command{}
+	patch.SetContext(t.Context())
+	patch.Flags().AddFlagSet(update.Flags())
+	// Cobra merges the root's persistent flags into update's set once any test executes it.
+	if patch.Flags().Lookup("json") == nil {
+		patch.Flags().Bool("json", true, "")
+	} else {
+		setCLIFlagForTest(t, patch, "json", "true")
+	}
+	for flag, value := range map[string]string{
+		"max-sandboxes": "24", "max-volume-storage": "32768", "max-images": "32", "max-snapshots": "12",
+	} {
+		setCLIFlagForTest(t, patch, flag, value)
+	}
+	var updated store.User
+	out = captureStdout(t, func() { err = update.RunE(patch, []string{"alice"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(out), &updated); err != nil || updated.ID != created.ID ||
+		updated.MaxSandboxes != 24 || updated.MaxCPUsPerSandbox != 4 || updated.MaxMemoryMBPerSandbox != 4096 ||
+		updated.MaxVolumeStorageMB != 32768 || updated.MaxImages != 32 || updated.MaxSnapshots != 12 ||
+		strings.Contains(out, `"api_key"`) || strings.Contains(out, created.APIKey) {
+		t.Fatalf("user update --json returned the wrong limits or exposed the key: %s (%v)", out, err)
+	}
+
 	var users []store.User
 	out = run(userListCmd, &users)
-	if len(users) != 1 || users[0].ID != created.ID ||
+	if len(users) != 1 || users[0] != updated ||
 		strings.Contains(out, `"api_key"`) || strings.Contains(out, created.APIKey) {
 		t.Fatal("user list --json must include the new user without its API key")
+	}
+	if err := cmd.Flags().Set("json", "false"); err != nil {
+		t.Fatal(err)
+	}
+	out = captureStdout(t, func() { err = userListCmd.RunE(cmd, nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	wantRow := fmt.Sprintf("%s alice 0/24 4 4096 %d 32768 32 12", created.ID, created.SubnetIndex)
+	if len(lines) != 2 || strings.Join(strings.Fields(lines[1]), " ") != wantRow {
+		t.Fatalf("user list omitted the new limits:\n%s", out)
+	}
+	if err := cmd.Flags().Set("json", "true"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The stopped-daemon path must refuse the same DB once it belongs
+	// to a cluster.
+	marker := clusterStatePath(dir)
+	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := update.RunE(patch, []string{"alice"}); err == nil || !strings.Contains(err.Error(), "offline admin is disabled") {
+		t.Fatalf("update with daemon stopped and cluster state present = %v", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
 	}
 
 	var rotated credential
